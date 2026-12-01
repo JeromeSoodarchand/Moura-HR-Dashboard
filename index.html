@@ -12796,6 +12796,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
                 <option value="">All departments</option>
               </select>
               <button class="btn btn-primary" onclick="renderAttendanceReport()">Filter</button>
+              <label class="txs" style="display:flex;gap:4px;align-items:center;cursor:pointer;color:var(--text2)" title="Show every date in the range, including days off, holidays, leave and absences"><input type="checkbox" id="att-show-missing" checked onchange="renderAttendanceReport()"> All dates</label>
               <button class="btn" onclick="exportAttendanceCSV()">&#x2B07; CSV</button>
               <button class="btn btn-primary" onclick="exportAttendanceExcel()">&#x2B07; Excel</button>
             </div>
@@ -13576,6 +13577,15 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
               <div class="fg"><label class="fl">Leave request notification email(s)</label>
                 <input class="fi" id="settings-leave-notify-emails" placeholder="arielle@valerefuneral.com, ervin@valerefuneral.com">
                 <div style="font-size:11.5px;color:var(--text3);margin-top:4px">Comma-separated. Copied on every leave request when it is submitted, in addition to the employee's manager. Leave blank to notify the manager only.</div>
+              </div>
+              <div class="fg"><label class="fl">Daily attendance alert</label>
+                <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;margin-bottom:6px">
+                  <input type="checkbox" id="settings-att-alert-enabled"> Email HR every morning at 10:00 with late arrivals, absences without leave, and missing clock-outs</label>
+                <input class="fi" id="settings-att-alert-emails" placeholder="Leave blank to use the HR alert email(s) above">
+                <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-xs" onclick="sendAttendanceAlertTest()">Send a test alert now</button>
+                  <span style="font-size:11.5px;color:var(--text3)">Comma-separated. Save the settings first; the test goes to the addresses saved for this company.</span>
+                </div>
               </div>
               <div class="fg"><label class="fl">Maximum permission duration</label>
                 <select class="fi" id="settings-permission-max">
@@ -19414,6 +19424,10 @@ function renderSettings(){
   _renderHrEmailWarning(cs);
   const lnEl2=document.getElementById('settings-leave-notify-emails');
   if(lnEl2) lnEl2.value=cs.leaveNotifyEmails||'';
+  const aaEn2=document.getElementById('settings-att-alert-enabled');
+  if(aaEn2) aaEn2.checked = cs.attendanceAlertEnabled===true || cs.attendanceAlertEnabled==='true';
+  const aaEm2=document.getElementById('settings-att-alert-emails');
+  if(aaEm2) aaEm2.value=cs.attendanceAlertEmails||'';
   const pmEl2=document.getElementById('settings-permission-max');
   if(pmEl2) pmEl2.value=String(permissionMaxMinutes());
   // Colour preview
@@ -19732,6 +19746,10 @@ function saveCompanySettings(){
   if(alertEl) cs.alertEmails=alertEl.value.trim();
   const lnEl=document.getElementById('settings-leave-notify-emails');
   if(lnEl) cs.leaveNotifyEmails=lnEl.value.trim();
+  const aaEn=document.getElementById('settings-att-alert-enabled');
+  if(aaEn) cs.attendanceAlertEnabled = aaEn.checked ? 'true' : 'false';
+  const aaEm=document.getElementById('settings-att-alert-emails');
+  if(aaEm) cs.attendanceAlertEmails=aaEm.value.trim();
   const pmEl=document.getElementById('settings-permission-max');
   if(pmEl){
     // Guard the parse: a blank or tampered select must not silently become 0,
@@ -19762,6 +19780,24 @@ function saveCompanySettings(){
   renderSettingsSummary(cs);
   _renderHrEmailWarning(cs);
   toast('Company settings saved!','success');
+}
+
+// Daily attendance alert (MTI HR minutes 27/11/2026, point 8). The alert itself
+// is built and sent by the database every morning at 10:00 (pg_cron ->
+// send_attendance_alert), so it goes out whether or not anyone has the app
+// open. This button asks the database for one now, marked [TEST].
+async function sendAttendanceAlertTest(){
+  if(!_COMPANY_ID){ toast('Select a company first.','error'); return; }
+  showLoader('Sending test alert…');
+  try{
+    const r = await sbRpc('send_attendance_alert', {p_company:_COMPANY_ID, p_test:true});
+    hideLoader();
+    if(r && r.ok && r.sent){
+      toast('Test alert sent to '+(r.to||[]).join(', ')+' — '+r.late+' late, '+r.absent+' absent, '+r.no_clockout+' not clocked out.','success');
+    } else {
+      toast('Not sent: '+((r&&r.reason)||'unknown reason'),'error');
+    }
+  }catch(e){ hideLoader(); toast('Could not send the test alert: '+(e.message||e),'error'); }
 }
 
 function applyBrandingToUI(cs){
@@ -20737,7 +20773,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761251';
+const _APP_VERSION='1780761252';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -21727,6 +21763,97 @@ function renderAttReportFilters(){
   if(isHODMode() && depts.length===1) sel.value = depts[0];
 }
 
+// ── EVERY DATE IN THE ATTENDANCE REPORT (v252) ──────────────────────────────
+// MTI HR minutes 27/11/2026, point 7: the report listed only the days that had
+// a record, so an absence was simply a missing line. With "All dates" ticked,
+// every date in the range is shown for every employee in the filter, and a day
+// with no record says why: day off, public holiday, approved leave, or absent.
+const ATT_ALL_DATES_MAX = 93;
+function _attDatesBetween(from, to){
+  const out = [];
+  if(!from || !to || to < from) return out;
+  for(let d = new Date(from+'T00:00:00'); ; d.setDate(d.getDate()+1)){
+    const ds = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    if(ds > to) break;
+    out.push(ds);
+    if(out.length > 400) break;
+  }
+  return out;
+}
+function _attAllDatesOn(){
+  const cb = document.getElementById('att-show-missing');
+  return !cb || cb.checked;
+}
+async function _attLeavesForReport(){
+  if(Array.isArray(_leaveRequests) && _leaveRequests.length) return _leaveRequests;
+  try{ _leaveRequests = await dbGetLeaveRequests(); }catch(e){}
+  return Array.isArray(_leaveRequests) ? _leaveRequests : [];
+}
+// Why an employee has no record on a date. null = not employed that day.
+function _attDayStatus(emp, date, leaves){
+  if(emp.start && date < emp.start) return null;
+  if(emp.lastDay && date > emp.lastDay) return null;
+  const hol = (getGlobalPublicHolidays()||[]).find(h=>h.date===date);
+  if(hol || (typeof isDayHoliday==='function' && isDayHoliday(date)))
+    return {kind:'holiday', label:'Public holiday'+(hol&&hol.name ? ' — '+hol.name : '')};
+  const lv = (leaves||[]).find(r=>
+    String(r.empId)===String(emp.id) && String(r.status||'').toLowerCase()==='approved' &&
+    r.type!=='permission' && r.fromDate<=date && r.toDate>=date);
+  if(!workingDowSet(emp.id).has(new Date(date+'T00:00:00').getDay()))
+    return lv ? {kind:'leave', label:'On leave — '+(getLEAVE_TYPES()[lv.type]?.label||lv.type)} : {kind:'off', label:'Day off'};
+  if(lv) return {kind:'leave', label:'On leave — '+(getLEAVE_TYPES()[lv.type]?.label||lv.type)};
+  const today = todayStr();
+  // Staff on a 7-day roster have their rest days nowhere in the system, so a
+  // day without a record cannot be called an absence -- say so instead.
+  if(workingDowSet(emp.id).size >= 7 && date < today)
+    return {kind:'norecord', label:'No record (roster: rest day or absent)'};
+  if(date > today) return {kind:'future', label:''};
+  if(date === today) return {kind:'today', label:'Not clocked in yet'};
+  return {kind:'absent', label:'Absent — no record'};
+}
+// One row per employee per date that has no attendance record at all.
+function _attMissingDayRows(emps, recs, from, to, leaves){
+  const have = new Set(recs.map(r=>String(r.empId)+'|'+r.date));
+  const rows = [];
+  const dates = _attDatesBetween(from, to);
+  emps.forEach(emp=>{
+    dates.forEach(d=>{
+      if(have.has(String(emp.id)+'|'+d) || (emp.userId && have.has(String(emp.userId)+'|'+d))) return;
+      const st = _attDayStatus(emp, d, leaves);
+      if(!st || st.kind==='future') return;
+      rows.push({id:'missing-'+emp.id+'-'+d, empId:emp.id, date:d, _missing:true, _status:st});
+    });
+  });
+  return rows;
+}
+const _ATT_STATUS_STYLE = {
+  absent:  'background:#FEE2E2;color:#991B1B',
+  leave:   'background:#DBEAFE;color:#1E40AF',
+  holiday: 'background:#EDE9FE;color:#6D28D9',
+  off:     'background:var(--bg2);color:var(--text3)',
+  today:   'background:#FEF3C7;color:#92400E',
+  norecord:'background:#FEF3C7;color:#92400E',
+};
+function _attMissingRowHtml(r){
+  const emp = gE(r.empId), c = emp ? aColor(emp.name) : '#888';
+  const st = r._status;
+  return `<tr style="border-bottom:1px solid var(--border);${st.kind==='absent'?'background:#FEF2F233':''}">
+      <td style="padding:8px 12px">
+        <div style="display:flex;align-items:center;gap:7px">
+          <div class="avatar" style="background:${c}22;color:${c};width:24px;height:24px;font-size:9px;flex-shrink:0">${emp?inits(emp.name):'?'}</div>
+          <div style="font-weight:500;font-size:12.5px">${emp?emp.name:'Unknown'}</div>
+        </div>
+      </td>
+      <td style="padding:8px 12px;color:var(--text2);font-size:12px">${fDate(r.date)}</td>
+      <td style="padding:8px 12px;color:var(--text3)">—</td>
+      <td style="padding:8px 12px;color:var(--text3)">—</td>
+      <td style="padding:8px 12px;color:var(--text3)">—</td>
+      <td style="padding:8px 12px;color:var(--text3)">—</td>
+      <td style="padding:8px 12px;font-size:11.5px"><span style="display:inline-block;border-radius:4px;padding:2px 8px;font-weight:600;${_ATT_STATUS_STYLE[st.kind]||''}">${st.label}</span></td>
+      <td style="padding:8px 12px"></td>
+    </tr>`;
+}
+
 async function renderAttendanceReport(){
   const from   = document.getElementById('att-date-from');
   const to     = document.getElementById('att-date-to');
@@ -21772,6 +21899,19 @@ async function renderAttendanceReport(){
   }
 
   if(tab==='anomaly') list = list.filter(r=>isAnomalous(r).flag);
+
+  // Every date (v252): days with no record, for the All records view.
+  if(tab==='all' && _attAllDatesOn()){
+    const _dates = _attDatesBetween(from.value, to.value);
+    if(_dates.length && _dates.length <= ATT_ALL_DATES_MAX){
+      const _leaves = await _attLeavesForReport();
+      const _miss = _attMissingDayRows(allEmps.filter(e=>e.status!=='offboarded' || (e.lastDay && e.lastDay>=from.value)), list, from.value, to.value, _leaves);
+      list = list.concat(_miss).sort((a,b)=>
+        b.date.localeCompare(a.date) ||
+        (a._missing?0:new Date(b.clockIn)-new Date(a.clockIn)) ||
+        String(gE(a.empId)?.name||'').localeCompare(String(gE(b.empId)?.name||'')));
+    }
+  }
 
   const tbody = document.getElementById('att-tbody');
   if(!tbody) return;
@@ -21827,6 +21967,7 @@ async function renderAttendanceReport(){
 
   // All records / Anomalies view
   tbody.innerHTML = list.map(r=>{
+    if(r._missing) return _attMissingRowHtml(r);
     const emp=gE(r.empId), c=emp?aColor(emp.name):'#888';
     const dur = r.durationMinutes||0;
     const pct = Math.min(100,Math.round(dur/480*100));
@@ -23014,7 +23155,11 @@ async function exportAttendanceExcel(){
     return true;
   });
 
-  if(!list.length){ toast('No records to export.','error'); return; }
+  // Every date (v252): with "All dates" ticked, each employee sheet lists every
+  // date in the range, and the days without a record say why.
+  const _allDates = _attAllDatesOn() && fromF && toF && _attDatesBetween(fromF, toF).length <= 400;
+  const _leavesX  = _allDates ? await _attLeavesForReport() : [];
+  if(!list.length && !_allDates){ toast('No records to export.','error'); return; }
 
   showLoader('Generating Excel…');
 
@@ -23045,7 +23190,7 @@ async function exportAttendanceExcel(){
     [`Generated: ${new Date().toLocaleString('en-GB')}`],
     [`Department: ${deptF||'All'}`],
     [],
-    ['Employee', 'Department', 'Days Present', 'Total Hours', 'Avg Hours/Day', 'Late Arrivals', 'Missing Clock-outs'],
+    ['Employee', 'Department', 'Days Present', 'Total Hours', 'Avg Hours/Day', 'Late Arrivals', 'Missing Clock-outs'].concat(_allDates ? ['Days Absent', 'Days on Leave'] : []),
   ];
 
   filteredEmps.forEach(emp=>{
@@ -23061,20 +23206,37 @@ async function exportAttendanceExcel(){
     const graceMins     = lh*60+lm+30;
     const lateCount     = empRecs.filter(r=>r.clockIn&&(new Date(r.clockIn).getHours()*60+new Date(r.clockIn).getMinutes())>graceMins).length;
     const missingOut    = empRecs.filter(r=>!r.clockOut).length;
-    summaryData.push([emp.name, emp.dept||'', daysPresent, totalHrs+'h', avgHrs+'h', lateCount, missingOut]);
+    const _row = [emp.name, emp.dept||'', daysPresent, totalHrs+'h', avgHrs+'h', lateCount, missingOut];
+    if(_allDates){
+      const _all = (byEmp[String(emp.id)]||[]).concat(emp.userId ? (byEmp[String(emp.userId)]||[]) : []);
+      const _miss = _attMissingDayRows([emp], _all, fromF, toF, _leavesX);
+      const _leaveDays = new Set(_all.filter(r=>r.location==='Leave').map(r=>r.date));
+      _miss.filter(m=>m._status.kind==='leave').forEach(m=>_leaveDays.add(m.date));
+      _row.push(_miss.filter(m=>m._status.kind==='absent').length, _leaveDays.size);
+    }
+    summaryData.push(_row);
   });
 
   const wsSummary = XLSX.utils.aoa_to_sheet(summaryData);
   // Style summary header
   wsSummary['A1'] = {v:'SOLENTRAHR — ATTENDANCE REPORT', t:'s'};
-  wsSummary['!cols'] = [{wch:30},{wch:20},{wch:14},{wch:14},{wch:14},{wch:14},{wch:18}];
+  wsSummary['!cols'] = [{wch:30},{wch:20},{wch:14},{wch:14},{wch:14},{wch:14},{wch:18},{wch:13},{wch:14}];
   XLSX.utils.book_append_sheet(wb, wsSummary, 'Summary');
 
   // One sheet per employee
-  Object.keys(byEmp).forEach(empId=>{
-    const emp = gE(empId);
-    if(!emp) return;
-    const recs = byEmp[empId].sort((a,b)=>a.date.localeCompare(b.date));
+  // With all dates, every employee in the filter gets a sheet (an employee who
+  // was absent throughout has no records but is exactly who HR needs to see).
+  const _sheetEmps = _allDates
+    ? filteredEmps
+    : Object.keys(byEmp).map(id=>gE(id)).filter(Boolean);
+  const _doneSheets = new Set();
+  _sheetEmps.forEach(emp=>{
+    if(!emp || _doneSheets.has(String(emp.id))) return;
+    _doneSheets.add(String(emp.id));
+    const empId = String(emp.id);
+    const recs = (byEmp[empId]||[]).concat(emp.userId && String(emp.userId)!==empId ? (byEmp[String(emp.userId)]||[]) : [])
+      .sort((a,b)=>a.date.localeCompare(b.date) || String(a.clockIn||'').localeCompare(String(b.clockIn||'')));
+    const _missRows = _allDates ? _attMissingDayRows([emp], recs, fromF, toF, _leavesX) : [];
 
     // Sheet name max 31 chars, no special chars
     const sheetName = emp.name.replace(/[\/*?:\[\]]/g,'').slice(0,31);
@@ -23097,7 +23259,16 @@ async function exportAttendanceExcel(){
     const [lh,lm] = shift.startTime.split(':').map(Number);
     const graceMins = lh*60+lm+30;
 
-    recs.forEach(r=>{
+    const _rowsInOrder = recs.concat(_missRows).sort((a,b)=>
+      a.date.localeCompare(b.date) || (a._missing?1:0)-(b._missing?1:0) || String(a.clockIn||'').localeCompare(String(b.clockIn||'')));
+    let _absentDays = 0;
+    _rowsInOrder.forEach(r=>{
+      if(r._missing){
+        const _dn = new Date(r.date+'T00:00:00').toLocaleDateString('en-GB',{weekday:'short'});
+        if(r._status.kind==='absent') _absentDays++;
+        sheetData.push([r.date, _dn, '—', '—', '—', '', '', r._status.kind==='absent' ? '⚠ '+r._status.label : r._status.label, '']);
+        return;
+      }
       const isLeave   = r.location==='Leave'||r.location==='Permission';
       const dur       = parseFloat(r.durationMinutes)||0;
       const hrs       = isLeave ? '' : (dur/60).toFixed(1);
@@ -23126,6 +23297,7 @@ async function exportAttendanceExcel(){
     sheetData.push(['Avg Hours/Day', presentDays>0?((totalMins/presentDays)/60).toFixed(1)+'h':'—']);
     sheetData.push(['Late Arrivals', lateCount]);
     sheetData.push(['Missing Clock-outs', recs.filter(r=>!r.clockOut&&r.location!=='Leave').length]);
+    if(_allDates) sheetData.push(['Days Absent (no record, no leave)', _absentDays]);
 
     const ws = XLSX.utils.aoa_to_sheet(sheetData);
     ws['!cols'] = [{wch:12},{wch:6},{wch:10},{wch:10},{wch:12},{wch:8},{wch:24},{wch:22},{wch:40}];
@@ -23139,15 +23311,15 @@ async function exportAttendanceExcel(){
   XLSX.writeFile(wb, filename);
 
   hideLoader();
-  dbAddAudit(CU?.name||'Admin', `Exported attendance Excel (${Object.keys(byEmp).length} employees, ${periodLabel})`);
-  toast(`Excel exported — ${Object.keys(byEmp).length} employee sheet${Object.keys(byEmp).length!==1?'s':''}!`, 'success');
+  dbAddAudit(CU?.name||'Admin', `Exported attendance Excel (${_doneSheets.size} employees, ${periodLabel}${_allDates?', all dates':''})`);
+  toast(`Excel exported — ${_doneSheets.size} employee sheet${_doneSheets.size!==1?'s':''}!`, 'success');
 }
 // ═══════════════════════════════════════════════════════════════════
 // END ATTENDANCE EXCEL EXPORT
 // ═══════════════════════════════════════════════════════════════════
 
 async function exportAttendanceCSV(){
-  const rows=[['Employee','Department','Date','Clock In','Clock Out','Duration','Location','Notes']];
+  const rows=[['Employee','Department','Date','Clock In','Clock Out','Duration','Location','Notes','Status']];
   // Apply same filters as the current view
   const empSearch = (document.getElementById('att-emp-search')?.value||'').toLowerCase().trim();
   const deptF     = document.getElementById('att-dept-filter')?.value||'';
@@ -23183,9 +23355,22 @@ async function exportAttendanceCSV(){
     return true;
   });
   list.sort((a,b)=>new Date(b.clockIn)-new Date(a.clockIn));
-  list.forEach(r=>{
+  // Every date (v252): add the days with no record, and a Status column.
+  let _csvRows = list;
+  if(_attAllDatesOn() && fromF && toF && _attDatesBetween(fromF, toF).length <= 400){
+    const _lv = await _attLeavesForReport();
+    _csvRows = list.concat(_attMissingDayRows(allEmps.filter(e=>e.status!=='offboarded' || (e.lastDay && e.lastDay>=fromF)), list, fromF, toF, _lv))
+      .sort((a,b)=>b.date.localeCompare(a.date) || String(gE(a.empId)?.name||'').localeCompare(String(gE(b.empId)?.name||'')) ||
+                   String(b.clockIn||'').localeCompare(String(a.clockIn||'')));
+  }
+  _csvRows.forEach(r=>{
     const emp=gE(r.empId);
-    rows.push([emp?emp.name:'',emp?emp.dept:'',r.date,fmtTime(r.clockIn),fmtTime(r.clockOut),fmtDuration(r.durationMinutes),r.location||'',r.notes||'']);
+    if(r._missing){
+      rows.push([emp?emp.name:'',emp?emp.dept:'',r.date,'','','','','',r._status.label]);
+      return;
+    }
+    const _st = (r.location==='Leave'||r.location==='Permission') ? 'On leave' : (!r.clockOut ? 'Missing clock-out' : 'Present');
+    rows.push([emp?emp.name:'',emp?emp.dept:'',r.date,fmtTime(r.clockIn),fmtTime(r.clockOut),fmtDuration(r.durationMinutes),r.location||'',r.notes||'',_st]);
   });
   const csv=rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='attendance_'+(fromF||'start')+'_to_'+(toF||todayStr())+'.csv';a.click();
