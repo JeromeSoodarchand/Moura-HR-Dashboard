@@ -20773,7 +20773,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761252';
+const _APP_VERSION='1780761253';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -21192,7 +21192,9 @@ function _openShiftIds(empId){
   const ids = new Set([String(empId)]);
   let emp = null;
   try { emp = gE(empId); } catch(e){}
-  if(emp && emp.userId) ids.add(String(emp.userId));
+  // The linked account number counts only when it is not some other
+  // employee's number (see _myEmpIds, v253).
+  if(emp && emp.userId && !getEmps().some(e=>String(e.id)===String(emp.userId))) ids.add(String(emp.userId));
   return ids;
 }
 
@@ -22098,19 +22100,44 @@ function openAttendanceModal(type){
     return;
   }
 }
+// ── WHOSE SHIFT IS THIS? (v253) ─────────────────────────────────────────────
+// A login account number (hr_users.id) is NOT an employee number, but the two
+// overlap: 17 active Corevest accounts carry the same number as a DIFFERENT
+// employee (Viswanand's account 32 = Anoushka's employee 32, Siva's account 34
+// = Viswanand's employee 34, ...). The clock screens fell back to the account
+// number when the person had no open shift of their own, so on 01/12/2026
+// Viswanand was shown Anoushka's 08:18 MTI clock-in as his, could not clock in,
+// and pressing Clock out would have closed her shift. These two helpers are the
+// only way the clock screens now decide who "me" is.
+function _findMyEmp(){
+  if(!CU) return null;
+  const emps = getEmps();
+  const digits = v => String(v||'').replace(/[^0-9]/g,'');
+  return (CU.empId ? emps.find(e=>String(e.id)===String(CU.empId)) : null) ||
+    emps.find(e=>e.userId && String(e.userId)===String(CU.id)) ||
+    emps.find(e=>
+      (CU.email && e.email && e.email.toLowerCase()===String(CU.email).toLowerCase()) ||
+      (CU.phone && e.phone && digits(e.phone)===digits(CU.phone))) ||
+    null;
+}
+function _myEmpIds(emp){
+  const ids = new Set();
+  if(emp && emp.id!=null) ids.add(String(emp.id));
+  if(CU && CU.empId) ids.add(String(CU.empId));
+  // An admin login with no employee record clocks in under its account number;
+  // only then is that number used, and never if it is somebody's employee number.
+  if(!ids.size && CU && CU.id!=null && !getEmps().some(e=>String(e.id)===String(CU.id))) ids.add(String(CU.id));
+  return ids;
+}
+
 function _openAttendanceModalInner(modal, content){
   if(true){
     const type='scanQR';
-    const emp=getEmps().find(e=>
-      (CU.email&&e.email&&e.email===CU.email)||
-      (CU.phone&&e.phone&&e.phone.replace(/[^0-9]/g,'')===CU.phone.replace(/[^0-9]/g,''))||
-      String(e.id)===String(CU.id)
-    )||null;
-    // Check active record by employee ID, then fall back to CU.id / CU.empId
+    const emp=_findMyEmp();
+    // Active record by this person's own employee number(s) only.
     let activeRec = emp ? getEmployeeActiveRecord(emp.id) : null;
     if(!activeRec){
-      const fallbackIds = new Set([String(CU.id), String(CU.empId||'')].filter(Boolean));
-      activeRec = findOpenShiftByIds(fallbackIds, _attendance);
+      activeRec = findOpenShiftByIds(_myEmpIds(emp), _attendance);
     }
     const isClockedIn=!!activeRec;
     const clockMode=emp?.clockMode||'qr';
@@ -23038,7 +23065,7 @@ async function anomalySaveNote(recId, idx, empId, type, date){
 // ── Handle QR code scanned from employee mobile screen ───────────────────────
 
 async function processClockAction(locationId, locationName, isClockedIn, empId){
-  if(!empId){ const emp=getEmps().find(e=>e.email===CU.email||String(e.id)===String(CU.id)); empId=emp?emp.id:null; }
+  if(!empId){ const emp=_findMyEmp(); empId=emp?emp.id:null; }
   if(!empId){toast('Your employee record not found. Contact HR.','error');return;}
   showLoader(isClockedIn?'Clocking out...':'Clocking in...');
   if(isClockedIn){
@@ -25718,15 +25745,15 @@ async function showEmployeeClockInScreen(user){
     if(emp){
       openRec = todayRecs.find(r=>String(r.empId)===String(emp.id)&&!r.clockOut);
     }
-    // If no emp record or no match by emp.id, also check by CU.id and CU.empId
-    // (covers HR/admin users who clocked in via the picker using their user/emp ID)
+    // If no match by emp.id, check this person's other own numbers -- never the
+    // login account number when it is someone else's employee number (v253).
     if(!openRec){
-      const fallbackIds = new Set([String(CU.id), String(CU.empId||'')].filter(Boolean));
+      const fallbackIds = _myEmpIds(emp);
       openRec = todayRecs.find(r=>fallbackIds.has(String(r.empId))&&!r.clockOut);
     }
   } catch(e){
     openRec = (_attendance||[]).find(r=>{
-      const ids = new Set([String(emp?.id||''), String(CU.id), String(CU.empId||'')].filter(Boolean));
+      const ids = _myEmpIds(emp);
       return ids.has(String(r.empId))&&!r.clockOut;
     });
   }
