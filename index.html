@@ -1400,7 +1400,8 @@ let _mpLeaveFormType = 'annual';
 // createLeaveAttendanceRecords() already halves the shift for ANY type whose
 // days = 0.5, so nothing downstream needed changing. Add a key here to open
 // half days to another type -- every gate reads this one list.
-const _HALF_DAY_TYPES = ['employer_local','sick'];
+// Unpaid and annual added in v251 at MTI HR's request (minutes of 27/11/2026).
+const _HALF_DAY_TYPES = ['employer_local','sick','unpaid','annual'];
 function allowsHalfDay(type){ return _HALF_DAY_TYPES.includes(type); }
 // Mobile half-day state. The sheet re-renders when the type is switched, so
 // these persist the choice across that re-render.
@@ -12866,12 +12867,16 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
           <div class="ch">
             <span class="ct" style="color:var(--amber)">&#9888; Attendance Anomalies</span>
             <div style="display:flex;gap:8px;align-items:center">
+              <label class="txs tm">From</label>
               <input type="date" class="si" id="anom-date" style="width:150px">
+              <label class="txs tm">To</label>
+              <input type="date" class="si" id="anom-to" style="width:150px">
               <button class="btn" style="border-color:var(--amber);color:var(--amber)" onclick="runAnomalyCheck()">Check</button>
+              <button class="btn" id="anom-export" style="display:none" onclick="exportAnomaliesCSV()">&#11015; CSV</button>
             </div>
           </div>
           <div id="anomaly-body">
-            <div style="padding:20px;text-align:center;color:var(--text3);font-size:13px">Select a date and click Check to scan for anomalies.</div>
+            <div style="padding:20px;text-align:center;color:var(--text3);font-size:13px">Select a date or a date range and click Check to scan for anomalies.</div>
           </div>
         </div>
       </div>
@@ -13014,13 +13019,18 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 <!-- Kiosk Leave — Admin/HR only -->
       <div id="kiosk-leave-section">
         <div class="card" style="margin-top:14px">
-                <div class="ch"><span class="ct">Leave for Kiosk-Only Employees</span><span style="font-size:12px;color:var(--text3)">Submit leave on behalf of kiosk-only staff</span></div>
+                <div class="ch"><span class="ct">Leave on Behalf of an Employee</span><span style="font-size:12px;color:var(--text3)">For any employee &middot; recorded as approved straight away</span></div>
                 <div class="cb">
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
                     <div class="fg"><label class="fl">Employee</label><select class="fs" id="kiosk-leave-emp"><option value="">— Select employee —</option></select></div>
-                    <div class="fg"><label class="fl">Leave type</label><select class="fs" id="kiosk-leave-type"></select></div>
+                    <div class="fg"><label class="fl">Leave type</label><select class="fs" id="kiosk-leave-type" onchange="onKioskLeaveTypeChange()"></select></div>
                     <div class="fg"><label class="fl">From date</label><input class="fi" id="kiosk-leave-from" type="date"></div>
                     <div class="fg"><label class="fl">To date</label><input class="fi" id="kiosk-leave-to" type="date"></div>
+                  </div>
+                  <div id="kiosk-leave-half-row" style="display:none;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:13px">
+                    <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="kiosk-leave-half"> Half day</label>
+                    <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="kiosk-leave-halfp" id="kiosk-leave-half-am" checked> Morning</label>
+                    <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="kiosk-leave-halfp" id="kiosk-leave-half-pm"> Afternoon</label>
                   </div>
                   <div class="fg"><label class="fl">Reason (optional)</label><input class="fi" id="kiosk-leave-reason" placeholder="e.g. Annual family trip"></div>
                   <div style="margin-top:10px;text-align:right"><button class="btn btn-primary" onclick="submitKioskLeave()">&#10003; Submit Leave</button></div>
@@ -13146,8 +13156,13 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
             <input class="fi" id="hrr-to" type="date" style="width:130px">
           </div>
           <div class="fg" style="margin:0"><label class="fl" style="margin-bottom:3px">Department</label>
-            <select class="fi" id="hrr-dept" style="width:140px">
+            <select class="fi" id="hrr-dept" style="width:140px" onchange="populateHRReportEmpFilter()">
               <option value="">All departments</option>
+            </select>
+          </div>
+          <div class="fg" style="margin:0"><label class="fl" style="margin-bottom:3px">Employee</label>
+            <select class="fi" id="hrr-emp" style="width:190px">
+              <option value="">All employees</option>
             </select>
           </div>
           <button class="btn btn-primary" onclick="generateHRReport()">Generate Report</button>
@@ -16155,8 +16170,24 @@ async function renderHRReports(){
     deptEl.innerHTML = '<option value="">All departments</option>' +
       getDepts().map(d=>`<option>${d}</option>`).join('');
   }
+  populateHRReportEmpFilter();
   // Auto-generate on load
   generateHRReport();
+}
+
+// Employee filter for HR Reports (MTI HR, 27/11/2026: "lateness report for
+// only one employee"). Lists the employees in the selected department, keeps
+// the current choice when it is still in the list.
+function populateHRReportEmpFilter(){
+  const sel = document.getElementById('hrr-emp');
+  if(!sel) return;
+  const dept = document.getElementById('hrr-dept')?.value||'';
+  const keep = sel.value;
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded'&&(!dept||e.dept===dept))
+    .sort((a,b)=>(a.name||'').localeCompare(b.name||''));
+  sel.innerHTML = '<option value="">All employees</option>' +
+    emps.map(e=>`<option value="${e.id}">${e.name}</option>`).join('');
+  if(keep && emps.some(e=>String(e.id)===String(keep))) sel.value = keep;
 }
 
 function setHRReportTab(tab, el){
@@ -16170,14 +16201,16 @@ function generateHRReport(){
   const from = document.getElementById('hrr-from')?.value||'';
   const to   = document.getElementById('hrr-to')?.value||'';
   const dept = document.getElementById('hrr-dept')?.value||'';
+  const empF = document.getElementById('hrr-emp')?.value||'';
   const out  = document.getElementById('hrr-output');
   if(!out) return;
   if(!from||!to){ out.innerHTML='<div class="card"><div class="cb" style="color:var(--text3);text-align:center;padding:24px">Please select a date range.</div></div>'; return; }
 
-  const emps = getScopedEmps().filter(e=>e.status!=='offboarded'&&(!dept||e.dept===dept));
-  const att  = (_attendance||[]).filter(r=>r.date>=from&&r.date<=to);
-  const lrs  = (_leaveRequests||[]).filter(r=>r.fromDate<=to&&r.toDate>=from&&(!dept||gE(r.empId)?.dept===dept));
-  const ots  = (_otRequests||[]).filter(r=>r.date>=from&&r.date<=to&&(!dept||gE(r.empId)?.dept===dept));
+  const _empOk = id => !empF || String(id)===String(empF);
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded'&&(!dept||e.dept===dept)&&_empOk(e.id));
+  const att  = (_attendance||[]).filter(r=>r.date>=from&&r.date<=to&&_empOk(r.empId));
+  const lrs  = (_leaveRequests||[]).filter(r=>r.fromDate<=to&&r.toDate>=from&&(!dept||gE(r.empId)?.dept===dept)&&_empOk(r.empId));
+  const ots  = (_otRequests||[]).filter(r=>r.date>=from&&r.date<=to&&(!dept||gE(r.empId)?.dept===dept)&&_empOk(r.empId));
 
   document.getElementById('hrr-export-csv').style.display='inline-block';
   document.getElementById('hrr-export-docx').style.display='inline-block';
@@ -20704,7 +20737,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761250';
+const _APP_VERSION='1780761251';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -23915,6 +23948,22 @@ async function dbSaveLeaveRequest(req){
     if(req.id && String(req.id).length<=12){
       const {error} = await _sb.from('leave_requests').update(row).eq('id',req.id);
       if(error){ console.error('Update leave error:',error); toast('Leave save error: '+error.message,'error'); return req; }
+      // An update that the database refuses (row-level security) reports no
+      // error and changes nothing. Until 01/12/2026 that is what happened to
+      // every HR cancellation: the screen said "cancelled, balance restored",
+      // the request stayed approved, and each retry refunded the days again.
+      // Read the row back and stop the caller before anything else is done.
+      const {data:_chk, error:_chkErr} = await _sb.from('leave_requests')
+        .select('id,status,type,from_date,to_date').eq('id',req.id).limit(1);
+      if(!_chkErr && (!_chk || !_chk[0] || _chk[0].status!==row.status ||
+          _chk[0].type!==row.type || _chk[0].from_date!==row.from_date || _chk[0].to_date!==row.to_date)){
+        dbAddAudit(CU?.name||'System',
+          'Leave request '+req.id+' was NOT saved (wanted status '+row.status+'): the database refused the change. Balance and attendance were left untouched.'
+        ).catch(()=>{});
+        const _e = new Error('The database did not save this change to the leave request, so nothing else was changed. Please refresh and try again, or contact IT.');
+        _e._leaveNotSaved = true;
+        throw _e;
+      }
       return req;
     } else {
       delete row.id;
@@ -23954,7 +24003,10 @@ async function dbSaveLeaveRequest(req){
       }
       return req;
     }
-  } catch(e){ console.error('dbSaveLeaveRequest exception:',e); toast('Leave save error: '+e.message,'error'); return req; }
+  } catch(e){
+    if(e && e._leaveNotSaved) throw e;   // the caller must stop -- see above
+    console.error('dbSaveLeaveRequest exception:',e); toast('Leave save error: '+e.message,'error'); return req;
+  }
 }
 
 // A stored 0 is a real balance, not a missing one. `x || 22` treats zero as absent
@@ -24099,7 +24151,7 @@ function workingDowSet(empId){
 // leave, so the same day could be requested twice and, once both were
 // approved, deducted twice (Gregory COMMARMOND, 14 Nov 2026).
 // A morning and an afternoon half day on the same date do not clash.
-async function findOverlappingLeave(empId, from, to, half){
+async function findOverlappingLeave(empId, from, to, half, excludeId){
   let rows = null;
   if(sbReady()){
     try{
@@ -24122,6 +24174,7 @@ async function findOverlappingLeave(empId, from, to, half){
       r.fromDate<=to && r.toDate>=from);
   }
   return rows.find(r=>{
+    if(excludeId!=null && String(r.id)===String(excludeId)) return false;
     if(half && from===to && r.fromDate===from && r.toDate===from && Number(r.days)===0.5){
       const theirs = r.halfPeriod==='pm' ? 'pm' : 'am';
       if(theirs !== half) return false;
@@ -24480,6 +24533,7 @@ async function reconcileWorkerApprovals(){
         if(emp?.email){
           await emailLeaveResultToEmployee(emp, req, true, '').catch(()=>{});
         }
+        emailLeaveCopyToHR(req, 'Approved', 'Approved by email').catch(()=>{});
 
         // Settled. The DB was stamped and verified before any of the above, so
         // this only brings the in-memory copy into line.
@@ -26546,35 +26600,21 @@ async function confirmPinLogin(empId, pin){
 
 
 
-async function runAnomalyCheck(){
-  const dateEl = document.getElementById('anom-date');
-  const date   = dateEl?.value || todayStr();
-  if(!dateEl?.value) dateEl.value = date;
+// Anomaly scan over a date range (v251; MTI HR minutes 27/11/2026, point 9).
+// The checks themselves are unchanged -- _anomaliesForDate() is the old
+// single-day body -- they now run once per day between From and To.
+let _lastAnomalies = [];
+const ANOMALY_MAX_DAYS = 62;
 
-  const body = document.getElementById('anomaly-body');
-  if(!body) return;
-  body.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text3);font-size:13px">Scanning...</div>';
-
-  // Load attendance for the selected date
-  let recs = [];
-  try{
-    recs = await dbGetAttendance(date, date);
-    // Sync to localStorage
-    const local = S.get('attendance',[]);
-    recs.forEach(r=>{ const i=local.findIndex(x=>String(x.id)===String(r.id)); if(i>=0)local[i]=r; else local.push(r); });
-    S.set('attendance', local);
-  } catch(e){
-    recs = S.get('attendance',[]).filter(r=>r.date===date);
-  }
-
-  const emps     = getScopedEmps().filter(e=>e.status!=='offboarded');
+function _anomaliesForDate(date, recs, emps){
   const isToday  = date === todayStr();
   const isWeekend= [0,6].includes(new Date(date+'T00:00:00').getDay());
   const isHoliday= isDayHoliday(date);
   const anomalies = [];
+  const dayRecs = recs.filter(r=>r.date===date);
 
   emps.forEach(emp=>{
-    const empRecs = recs.filter(r=>String(r.empId)===String(emp.id));
+    const empRecs = dayRecs.filter(r=>String(r.empId)===String(emp.id));
 
     // Missing attendance (not a weekend/holiday, not today still in progress)
     if(empRecs.length===0 && !isWeekend && !isHoliday){
@@ -26624,19 +26664,83 @@ async function runAnomalyCheck(){
       }
     });
   });
-
-  renderAnomalyList(anomalies, date);
+  return anomalies;
 }
 
-function renderAnomalyList(anomalies, date){
+async function runAnomalyCheck(){
+  const dateEl = document.getElementById('anom-date');
+  const toEl   = document.getElementById('anom-to');
+  const from   = dateEl?.value || todayStr();
+  if(dateEl && !dateEl.value) dateEl.value = from;
+  let to = toEl?.value || from;
+  if(to < from){ toast('The To date must be on or after the From date.','error'); return; }
+  const dates = [];
+  for(let d = new Date(from+'T00:00:00'); ; d.setDate(d.getDate()+1)){
+    const ds = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    if(ds > to) break;
+    dates.push(ds);
+    if(dates.length > ANOMALY_MAX_DAYS){ toast('Please choose a range of '+ANOMALY_MAX_DAYS+' days or fewer.','error'); return; }
+  }
+
   const body = document.getElementById('anomaly-body');
   if(!body) return;
+  body.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text3);font-size:13px">Scanning...</div>';
+
+  // Load attendance for the selected range
+  let recs = [];
+  try{
+    recs = await dbGetAttendance(from, to);
+    // Sync to localStorage
+    const local = S.get('attendance',[]);
+    recs.forEach(r=>{ const i=local.findIndex(x=>String(x.id)===String(r.id)); if(i>=0)local[i]=r; else local.push(r); });
+    S.set('attendance', local);
+  } catch(e){
+    recs = S.get('attendance',[]).filter(r=>r.date>=from && r.date<=to);
+  }
+
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded');
+  const anomalies = [];
+  dates.forEach(d=>{ anomalies.push(..._anomaliesForDate(d, recs, emps)); });
+  _lastAnomalies = anomalies;
+  renderAnomalyList(anomalies, from, to);
+}
+
+function exportAnomaliesCSV(){
+  if(!_lastAnomalies.length){ toast('Run the check first.','error'); return; }
+  const from = document.getElementById('anom-date')?.value || '';
+  const to   = document.getElementById('anom-to')?.value || from;
+  const rows = [['Date','Employee','Department','Anomaly','Clock In','Clock Out','Duration','Detail','Note']];
+  _lastAnomalies.forEach(a=>{
+    rows.push([
+      a.date, a.emp?.name||'', a.emp?.dept||'', ANOMALY_TYPES[a.type]?.label||a.type,
+      a.rec ? fmtTime(a.rec.clockIn) : '',
+      a.rec && a.rec.clockOut ? fmtTime(a.rec.clockOut) : (a.rec ? 'Open' : ''),
+      a.rec && a.rec.durationMinutes ? fmtDuration(a.rec.durationMinutes) : '',
+      a.note||'', a.rec?.notes||''
+    ]);
+  });
+  const csv = rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  a.download = 'attendance_anomalies_'+from+(to&&to!==from?'_to_'+to:'')+'.csv';
+  a.click();
+  dbAddAudit(CU?.name||'Admin','Exported attendance anomalies '+from+(to&&to!==from?' to '+to:'')).catch(()=>{});
+  toast('Anomalies exported.','success');
+}
+
+function renderAnomalyList(anomalies, date, dateTo){
+  const body = document.getElementById('anomaly-body');
+  if(!body) return;
+  const _span = (dateTo && dateTo!==date) ? fDate(date)+' to '+fDate(dateTo) : fDate(date);
+  const _multi = !!(dateTo && dateTo!==date);
+  const _exp = document.getElementById('anom-export');
+  if(_exp) _exp.style.display = anomalies.length ? 'inline-block' : 'none';
 
   if(!anomalies.length){
     body.innerHTML = '<div style="padding:24px;text-align:center">'+
       '<div style="font-size:32px;margin-bottom:8px">✅</div>'+
       '<div style="font-size:14px;font-weight:500;color:var(--green)">No anomalies found</div>'+
-      '<div style="font-size:12.5px;color:var(--text3);margin-top:4px">All attendance records for '+fDate(date)+' look normal.</div>'+
+      '<div style="font-size:12.5px;color:var(--text3);margin-top:4px">All attendance records for '+_span+' look normal.</div>'+
     '</div>';
     return;
   }
@@ -26660,6 +26764,7 @@ function renderAnomalyList(anomalies, date){
         '<div class="avatar" style="background:'+c+'22;color:'+c+';width:26px;height:26px;font-size:10px">'+inits(a.emp.name)+'</div>'+
         '<div><div style="font-weight:500">'+a.emp.name+'</div><div class="txs tm">'+( a.emp.dept||'')+'</div></div>'+
       '</div></td>'+
+      (_multi ? '<td class="tm txs" style="white-space:nowrap">'+fDate(a.date)+'</td>' : '')+
       '<td><span style="display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:20px;font-size:11.5px;font-weight:500;background:'+cfg.bg+';color:'+cfg.color+'">'+cfg.icon+' '+cfg.label+'</span></td>'+
       '<td class="tm txs">'+( a.rec ? fmtTime(a.rec.clockIn) : '—')+'</td>'+
       '<td class="tm txs">'+( a.rec && a.rec.clockOut ? fmtTime(a.rec.clockOut) : a.rec ? '<span style="color:var(--red)">Open</span>' : '—')+'</td>'+
@@ -26681,13 +26786,14 @@ function renderAnomalyList(anomalies, date){
 
   body.innerHTML =
     '<div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:4px;align-items:center">'+
-      '<span style="font-size:12px;font-weight:600;color:var(--text2);margin-right:6px">'+anomalies.length+' anomaly'+(anomalies.length!==1?'ies':'')+' on '+fDate(date)+':</span>'+
+      '<span style="font-size:12px;font-weight:600;color:var(--text2);margin-right:6px">'+anomalies.length+' anomal'+(anomalies.length!==1?'ies':'y')+(_multi?' from ':' on ')+_span+':</span>'+
       summary+
     '</div>'+
     '<div style="overflow-x:auto">'+
     '<table style="width:100%;font-size:13px;border-collapse:collapse">'+
       '<thead><tr style="background:var(--bg2)">'+
         '<th style="text-align:left;padding:10px 14px;font-size:12px;font-weight:600;color:var(--text2)">Employee</th>'+
+        (_multi ? '<th style="text-align:left;padding:10px 14px;font-size:12px;font-weight:600;color:var(--text2)">Date</th>' : '')+
         '<th style="text-align:left;padding:10px 14px;font-size:12px;font-weight:600;color:var(--text2)">Anomaly</th>'+
         '<th style="text-align:left;padding:10px 14px;font-size:12px;font-weight:600;color:var(--text2)">Clock In</th>'+
         '<th style="text-align:left;padding:10px 14px;font-size:12px;font-weight:600;color:var(--text2)">Clock Out</th>'+
@@ -29876,6 +29982,15 @@ async function restoreLeaveBalance(req){
     if(!sbReady()) return;
     const days = parseFloat(req.days)||0;
     if(!days) return;
+    // Email approvals settled on 01/12/2026 without a deduction (HR had already
+    // hand-edited those balances) carry this marker. Their days were never
+    // taken off, so there is nothing to give back.
+    if(String(req.sideEffectsAt||'').startsWith('not-deducted')){
+      dbAddAudit(CU?.name||'System',
+        `No days returned for request ${req.id} (${gE(req.empId)?.name||req.empId}) — its balance was never deducted`
+      ).catch(()=>{});
+      return;
+    }
     const label = getLEAVE_TYPES()[req.type]?.label || req.type;
     const who   = gE(req.empId)?.name || req.empId;
 
@@ -30294,7 +30409,9 @@ function renderLeaveTable(){
     // HR/Admin can always cancel (append to existing buttons or set new)
     if(canEdit() && (req.status==='pending'||req.status==='approved')){
       const cancelBtn = `<button class="btn btn-xs btn-danger" onclick="hrCancelLeave('${req.id}')" style="margin-left:4px">&#x2715; Cancel</button>`;
-      const editBtn = req.status==='pending' ? `<button class="btn btn-xs" onclick="openEditLeaveModal('${req.id}')">&#9998; Edit</button>` : '';
+      const editBtn = req.status==='pending'
+        ? `<button class="btn btn-xs" onclick="openEditLeaveModal('${req.id}')">&#9998; Edit</button>`
+        : `<button class="btn btn-xs" onclick="openCorrectLeaveModal('${req.id}')" title="Change the type, dates or half day of this approved leave">&#9998; Correct</button>`;
       if(!actionBtns){
         actionBtns = editBtn + cancelBtn;
       } else {
@@ -30447,7 +30564,7 @@ async function notifyHODofLeaveRequest(req){
   // manager/HR routing above and never double-sends to someone already on it.
   const _copyList = [];
   const _seen = new Set(hodList.map(h=>(h.email||'').toLowerCase()).filter(Boolean));
-  (getSettings().leaveNotifyEmails||'').split(',').map(e=>e.trim()).filter(Boolean).forEach(addr=>{
+  (getSettings().leaveNotifyEmails||'').split(/[,;]/).map(e=>e.trim()).filter(Boolean).forEach(addr=>{
     const key = addr.toLowerCase();
     if(_seen.has(key)) return;
     _seen.add(key);
@@ -30471,7 +30588,72 @@ function removeJobTitle(i){var cs=getSettings();cs.jobTitles.splice(i,1);S.set('
 function renderCustomEventTypes(){var el=document.getElementById('custom-event-types-list');if(!el)return;var t=getSettings().customEventTypes||[];if(!t.length){el.innerHTML='<div style="color:var(--text3);font-size:12.5px">No custom types yet. Built-in: Absence, Warning, Training, Milestone.</div>';return;}el.innerHTML='<table style="width:100%;font-size:12.5px;border-collapse:collapse"><thead><tr style="background:var(--bg2)"><th style="padding:6px 10px;text-align:left">Name</th><th style="padding:6px 10px;text-align:left">Key</th><th style="padding:6px 10px;text-align:left">Colour</th><th></th></tr></thead><tbody>'+t.map(function(x,i){return '<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px 10px"><span style="background:'+(x.bg||'#f5f5f5')+';color:'+x.color+';padding:2px 8px;border-radius:20px;font-size:12px;font-weight:600">'+x.label+'</span></td><td style="padding:7px 10px;color:var(--text3)">'+x.key+'</td><td style="padding:7px 10px"><span style="display:inline-block;width:20px;height:20px;border-radius:4px;background:'+x.color+'"></span></td><td style="padding:7px 10px;text-align:right"><button class="btn btn-xs btn-danger" onclick="removeCustomEventType('+i+')">Remove</button></td></tr>';}).join('')+'</tbody></table>';}
 function addCustomEventType(){var label=document.getElementById('new-evt-label');var key=document.getElementById('new-evt-key');var colorEl=document.getElementById('new-evt-color');var lv=label&&label.value.trim();var kv=(key&&key.value.trim()||'').toLowerCase().replace(/[^a-z0-9_]/g,'_');var color=colorEl&&colorEl.value||'#6c3483';if(!lv||!kv){toast('Enter name and key.','error');return;}var cs=getSettings();if((cs.customEventTypes||[]).find(function(t){return t.key===kv;})||TCFG_BASE[kv]){toast('Key already exists.','error');return;}cs.customEventTypes=(cs.customEventTypes||[]).concat([{label:lv,key:kv,color:color,bg:color+'22'}]);S.set('companySettings',cs);if(label)label.value='';if(key)key.value='';renderCustomEventTypes();toast('Event type added.','success');}
 function removeCustomEventType(i){var cs=getSettings();cs.customEventTypes.splice(i,1);S.set('companySettings',cs);renderCustomEventTypes();}
-function populateKioskLeaveEmpSelect(){var sel=document.getElementById('kiosk-leave-emp');if(!sel)return;var emps=getEmps().filter(function(e){return e.status!=='offboarded'&&e.clockMode==='kiosk';});sel.innerHTML='<option value="">— Select employee —</option>'+emps.map(function(e){return '<option value="'+e.id+'">'+e.name+' — '+(e.dept||'')+'</option>';}).join('');}async function submitKioskLeave(){var empId=document.getElementById('kiosk-leave-emp')&&document.getElementById('kiosk-leave-emp').value;var type=document.getElementById('kiosk-leave-type')&&document.getElementById('kiosk-leave-type').value;var from=document.getElementById('kiosk-leave-from')&&document.getElementById('kiosk-leave-from').value;var to=document.getElementById('kiosk-leave-to')&&document.getElementById('kiosk-leave-to').value;var reason=(document.getElementById('kiosk-leave-reason')&&document.getElementById('kiosk-leave-reason').value)||'';if(!empId||!from||!to){toast('Fill employee and dates.','error');return;}if(to<from){toast('End date must be after start.','error');return;}var days=countWorkingDays(from,to,empId);if(!days){toast('No working days in range.','error');return;}var _kOverlap=await findOverlappingLeave(empId,from,to,null);if(_kOverlap){toast(overlapMessage(_kOverlap),'error');return;}var req={id:Date.now(),empId:empId,type:type,fromDate:from,toDate:to,days:days,reason:reason,status:'approved',hodStatus:'approved',hodApprovedBy:CU.name,hodApprovedAt:new Date().toISOString(),hrStatus:'approved',hrApprovedBy:CU.name,hrApprovedAt:new Date().toISOString(),reviewedBy:CU.name,reviewNote:'Submitted by HR on behalf of kiosk employee',createdAt:new Date().toISOString(),submittedByHR:true};showLoader('Saving...');try{var saved=await dbSaveLeaveRequest(req);_leaveRequests.unshift(saved||req);await deductLeaveBalance(req);hideLoader();toast((gE(empId)&&gE(empId).name||'Employee')+': '+days+' day(s) leave recorded.','success');['kiosk-leave-emp','kiosk-leave-from','kiosk-leave-to','kiosk-leave-reason'].forEach(function(id){var e=document.getElementById(id);if(e)e.value='';});dbAddAudit(CU.name,'Kiosk leave: '+(gE(empId)&&gE(empId).name||empId)+' '+from+' to '+to);}catch(e){hideLoader();toast('Error: '+(e.message||e),'error');}}
+// "Leave on behalf of an employee" (HR/admin). Until v251 this listed kiosk
+// staff only -- 52 of MTI's 111 -- had no half day, and wrote no attendance.
+// MTI HR minutes 27/11/2026, points 3 and 4.
+function populateKioskLeaveEmpSelect(){
+  const sel = document.getElementById('kiosk-leave-emp');
+  if(!sel) return;
+  const keep = sel.value;
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded')
+    .sort((a,b)=>(a.name||'').localeCompare(b.name||''));
+  sel.innerHTML = '<option value="">— Select employee —</option>' +
+    emps.map(e=>'<option value="'+e.id+'">'+e.name+' — '+(e.dept||'')+'</option>').join('');
+  if(keep && emps.some(e=>String(e.id)===String(keep))) sel.value = keep;
+  onKioskLeaveTypeChange();
+}
+function onKioskLeaveTypeChange(){
+  const type = document.getElementById('kiosk-leave-type')?.value;
+  const row  = document.getElementById('kiosk-leave-half-row');
+  const ok   = allowsHalfDay(type);
+  if(row) row.style.display = ok ? 'flex' : 'none';
+  if(!ok){ const cb = document.getElementById('kiosk-leave-half'); if(cb) cb.checked = false; }
+}
+async function submitKioskLeave(){
+  const empId  = document.getElementById('kiosk-leave-emp')?.value;
+  const type   = document.getElementById('kiosk-leave-type')?.value;
+  const from   = document.getElementById('kiosk-leave-from')?.value;
+  const to     = document.getElementById('kiosk-leave-to')?.value;
+  const reason = document.getElementById('kiosk-leave-reason')?.value || '';
+  const isHalf = !!document.getElementById('kiosk-leave-half')?.checked && allowsHalfDay(type);
+  const half   = document.getElementById('kiosk-leave-half-pm')?.checked ? 'pm' : 'am';
+  if(!empId||!from||!to){ toast('Fill employee and dates.','error'); return; }
+  if(to<from){ toast('End date must be after start.','error'); return; }
+  if(isHalf && from!==to){ toast('A half day must be a single date — set the same From and To date.','error'); return; }
+  const rawDays = countWorkingDays(from, to, empId);
+  if(!rawDays && type!=='permission'){ toast('No working days in range.','error'); return; }
+  const days = (isHalf && rawDays>0) ? 0.5 : rawDays;
+  const overlap = await findOverlappingLeave(empId, from, to, isHalf ? half : null);
+  if(overlap){ toast(overlapMessage(overlap),'error'); return; }
+  const nowIso = new Date().toISOString();
+  const req = {
+    id: Date.now(), empId, type, fromDate: from, toDate: to, days, reason,
+    halfPeriod: isHalf ? half : null,
+    status:'approved', hodStatus:'approved', hodApprovedBy:CU.name, hodApprovedAt:nowIso,
+    hrStatus:'approved', hrApprovedBy:CU.name, hrApprovedAt:nowIso,
+    reviewedBy:CU.name, reviewNote:'Submitted by HR on behalf of the employee',
+    createdAt:nowIso, submittedByHR:true
+  };
+  const name = gE(empId)?.name || 'Employee';
+  showLoader('Saving...');
+  try{
+    const saved = await dbSaveLeaveRequest(req);
+    const rec = saved || req;
+    _leaveRequests.unshift(rec);
+    await deductLeaveBalance(rec);
+    await createLeaveAttendanceRecords(rec).catch(()=>{});
+    emailLeaveCopyToHR(rec, 'Recorded by HR', reason).catch(()=>{});
+    hideLoader();
+    toast(name+': '+days+' day(s) leave recorded.','success');
+    ['kiosk-leave-emp','kiosk-leave-from','kiosk-leave-to','kiosk-leave-reason'].forEach(id=>{
+      const e = document.getElementById(id); if(e) e.value = '';
+    });
+    const cb = document.getElementById('kiosk-leave-half'); if(cb) cb.checked = false;
+    dbAddAudit(CU.name, 'Leave recorded on behalf of '+name+': '+(getLEAVE_TYPES()[type]?.label||type)+' '+from+' to '+to+
+      ', '+days+' day(s)'+(isHalf ? ' ('+(half==='pm'?'afternoon':'morning')+')' : ''));
+    renderLeave();
+  }catch(e){ hideLoader(); toast('Error: '+(e.message||e),'error'); }
+}
 
 // ── WHATSAPP HOD NOTIFICATION ────────────────────────────────────────────────
 function buildHODWhatsAppLink(emp, hodPhone, req){
@@ -30582,6 +30764,9 @@ async function notifyEmployeeLeaveResult(req, approved, note){
     `Leave ${statusLabel.toLowerCase()} for ${emp.name} — ${leaveLabel}, ${dateRange}.`,
     approved ? 'success' : 'error'
   );
+
+  // Copy to the company's leave notification address(es), if set.
+  emailLeaveCopyToHR(req, approved ? 'Approved' : 'Rejected', note).catch(()=>{});
 
   // Send email to employee if they have an email address
   if(emp.email){
@@ -30715,6 +30900,7 @@ This will restore the leave balance.`)) return;
     if(idx>=0) _leaveRequests[idx] = req;
     S.set('leaveRequests', _leaveRequests);
     dbAddAudit(CU.name, `Cancelled ${wasApproved?'approved':req.status} leave for ${empName}: ${fDate(req.fromDate)} – ${fDate(req.toDate)}, ${req.days} day(s)${wasApproved?' — balance restored':''}`);
+    emailLeaveCopyToHR(req, 'Cancelled', note).catch(()=>{});
     if(wasApproved){
       // They were told it was approved, so they need telling it is not.
       await dbSaveNotification({
@@ -30812,6 +30998,178 @@ function openEditLeaveModal(reqId){
       <button class="btn btn-primary" onclick="submitEditLeave('${req.id}')">Save changes</button>
     </div>`;
   document.getElementById('mb').classList.add('open');
+}
+
+// ── HR CORRECTION OF AN APPROVED LEAVE (v251) ────────────────────────────────
+// MTI HR minutes 27/11/2026, point 1: a sick day applied for the next morning
+// (backdated) and then found to be wrong could not be put right -- an approved
+// leave could only be cancelled, and the cancellation itself was not being
+// saved. This changes the type, dates or half day in place: the request stays
+// approved, the old days go back, the corrected days are taken, and the
+// attendance record follows.
+function openCorrectLeaveModal(reqId){
+  const req = _leaveRequests.find(r=>String(r.id)===String(reqId));
+  if(!req) return;
+  if(!canEdit()){ toast('Only HR can correct an approved leave.','error'); return; }
+  if(req.status!=='approved'){ openEditLeaveModal(reqId); return; }
+  const emp = gE(req.empId);
+  const isHalf = parseFloat(req.days)===0.5;
+  const mb = document.getElementById('mbox');
+  if(!mb) return;
+  mb.className = 'modal-box';
+  mb.innerHTML = `
+    <div class="modal-title">Correct Approved Leave <button class="modal-close" onclick="closeModal()">&#x2715;</button></div>
+    <div style="background:var(--bg2);border-radius:var(--radius);padding:10px 12px;margin-bottom:14px;font-size:13px">
+      <strong>${emp?.name||req.empId}</strong> — currently ${getLEAVE_TYPES()[req.type]?.label||req.type},
+      ${req.fromDate===req.toDate ? fDate(req.fromDate) : fDate(req.fromDate)+' – '+fDate(req.toDate)}, ${req.days} day(s).<br>
+      The leave stays approved. The old days are returned to the balance, the corrected days are taken,
+      and the attendance record is updated. No approval is needed.
+    </div>
+    <div class="fg"><label class="fl">Leave type *</label>
+      <select class="fs" id="lvc-type" onchange="onCorrectLeaveTypeChange()">
+        ${Object.entries(getLEAVE_TYPES()).map(([k,v])=>`<option value="${k}" ${req.type===k?'selected':''}>${v.label}</option>`).join('')}
+      </select>
+    </div>
+    <div class="fr">
+      <div class="fg"><label class="fl">From *</label><input class="fi" id="lvc-from" type="date" value="${req.fromDate}"></div>
+      <div class="fg"><label class="fl">To *</label><input class="fi" id="lvc-to" type="date" value="${req.toDate}"></div>
+    </div>
+    <div id="lvc-half-row" style="display:${allowsHalfDay(req.type)?'flex':'none'};gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:13px">
+      <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="lvc-half" ${isHalf?'checked':''}> Half day</label>
+      <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="lvc-halfp" id="lvc-half-am" ${req.halfPeriod!=='pm'?'checked':''}> Morning</label>
+      <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="lvc-halfp" id="lvc-half-pm" ${req.halfPeriod==='pm'?'checked':''}> Afternoon</label>
+    </div>
+    <div class="fg"><label class="fl">Reason for the correction *</label>
+      <input class="fi" id="lvc-note" placeholder="e.g. Applied as sick leave, should be local leave">
+    </div>
+    <div class="mf">
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitCorrectLeave('${req.id}')">Save correction</button>
+    </div>`;
+  document.getElementById('mb').classList.add('open');
+}
+function onCorrectLeaveTypeChange(){
+  const type = document.getElementById('lvc-type')?.value;
+  const row = document.getElementById('lvc-half-row');
+  const ok = allowsHalfDay(type);
+  if(row) row.style.display = ok ? 'flex' : 'none';
+  if(!ok){ const cb = document.getElementById('lvc-half'); if(cb) cb.checked = false; }
+}
+async function submitCorrectLeave(reqId){
+  const req = _leaveRequests.find(r=>String(r.id)===String(reqId));
+  if(!req) return;
+  if(!canEdit()){ toast('Only HR can correct an approved leave.','error'); return; }
+  if(req.status!=='approved'){ toast('This leave is no longer approved. Refresh the page.','error'); return; }
+  const type = document.getElementById('lvc-type')?.value;
+  const from = document.getElementById('lvc-from')?.value;
+  const to   = document.getElementById('lvc-to')?.value;
+  const note = (document.getElementById('lvc-note')?.value||'').trim();
+  const isHalf = !!document.getElementById('lvc-half')?.checked && allowsHalfDay(type);
+  const half = document.getElementById('lvc-half-pm')?.checked ? 'pm' : 'am';
+  if(!type||!from||!to){ toast('Please fill all required fields.','error'); return; }
+  if(to<from){ toast('End date must be after start date.','error'); return; }
+  if(!note){ toast('Please give a reason for the correction.','error'); return; }
+  if(isHalf && from!==to){ toast('A half day must be a single date — set the same From and To date.','error'); return; }
+  const rawDays = countWorkingDays(from, to, req.empId);
+  if(!rawDays && type!=='permission'){ toast('No working days in selected range.','error'); return; }
+  const days = (isHalf && rawDays>0) ? 0.5 : rawDays;
+  const newHalf = isHalf ? half : null;
+  if(type===req.type && from===req.fromDate && to===req.toDate && days===parseFloat(req.days) && (newHalf||null)===(req.halfPeriod||null)){
+    toast('Nothing has changed.','info'); return;
+  }
+  const overlap = await findOverlappingLeave(req.empId, from, to, newHalf, req.id);
+  if(overlap){ toast(overlapMessage(overlap),'error'); return; }
+
+  const emp = gE(req.empId);
+  const L = t => getLEAVE_TYPES()[t]?.label || t;
+  const span = (f,t) => f===t ? fDate(f) : fDate(f)+' – '+fDate(t);
+  const before = `${L(req.type)}, ${span(req.fromDate,req.toDate)}, ${req.days} day(s)`;
+  const after  = `${L(type)}, ${span(from,to)}, ${days} day(s)${newHalf?(newHalf==='pm'?' (afternoon)':' (morning)'):''}`;
+  if(!confirm(`Correct this approved leave for ${emp?.name||req.empId}?\n\nFrom: ${before}\nTo:   ${after}`)) return;
+
+  const old = {...req};
+  const reviewNote = (req.reviewNote ? req.reviewNote+' | ' : '') +
+    `Corrected by ${CU?.name||'HR'} on ${fDate(todayStr())}: was ${before}. Reason: ${note}`;
+  showLoader('Saving correction…');
+  try{
+    // 1. Save the corrected request and PROVE it stuck before touching anything else.
+    const row = { type, from_date:from, to_date:to, days, half_period:newHalf,
+                  review_note:reviewNote, updated_at:new Date().toISOString() };
+    const {error} = await _sb.from('leave_requests').update(row).eq('id', req.id);
+    if(error) throw error;
+    const {data:chk} = await _sb.from('leave_requests')
+      .select('id,type,from_date,to_date,days,status').eq('id', req.id).limit(1);
+    if(!chk || !chk[0] || chk[0].type!==type || chk[0].from_date!==from || chk[0].to_date!==to ||
+       parseFloat(chk[0].days)!==days || chk[0].status!=='approved'){
+      throw new Error('The database did not save the correction, so nothing else was changed. Please refresh and try again, or contact IT.');
+    }
+    // 2. Undo the old request's effects.
+    await restoreLeaveBalance({...old, status:'corrected'});
+    await removeLeaveAttendanceRecords(old);
+    // 3. Apply the corrected request's effects. sideEffectsAt is cleared on the
+    //    copy only: it marks the old deduction, which has just been reversed.
+    const neu = {...req, type, fromDate:from, toDate:to, days, halfPeriod:newHalf, reviewNote, sideEffectsAt:null};
+    await deductLeaveBalance(neu);
+    await createLeaveAttendanceRecords(neu).catch(()=>{});
+    Object.assign(req, {type, fromDate:from, toDate:to, days, halfPeriod:newHalf, reviewNote});
+    S.set('leaveRequests', _leaveRequests);
+    _leaveBalances = await dbGetLeaveBalances().catch(()=>_leaveBalances);
+    dbAddAudit(CU?.name||'HR', `Corrected approved leave for ${emp?.name||req.empId}: ${before} → ${after}. Reason: ${note}`).catch(()=>{});
+    dbSaveNotification({
+      empId: req.empId, kind:'leave_approved',
+      title: `Leave corrected — now ${L(type)}, ${span(from,to)}`,
+      body:  `Your approved leave was corrected by ${CU?.name||'HR'}. Was: ${before}. Now: ${after}.`,
+      refType:'leave_request', refId:req.id,
+    }).catch(()=>{});
+    emailLeaveCopyToHR(req, 'Corrected', `Was ${before}. ${note}`).catch(()=>{});
+    hideLoader();
+    closeModal();
+    toast('Leave corrected — balance and attendance updated.','success');
+    renderLeave();
+  }catch(e){
+    hideLoader();
+    toast('Correction not saved: '+(e.message||e),'error');
+  }
+}
+
+// Copy of a leave decision to the company's "Leave request notification
+// email(s)" (Company Settings). Those addresses already receive new requests;
+// from v251 they also hear when a leave is approved, rejected, cancelled,
+// corrected or recorded by HR. MTI HR minutes 27/11/2026, point 2.
+function _leaveCopyRecipients(){
+  return (getSettings().leaveNotifyEmails||'').split(/[,;]/).map(e=>e.trim()).filter(e=>e.includes('@'));
+}
+async function emailLeaveCopyToHR(req, outcome, note){
+  const to = _leaveCopyRecipients();
+  if(!to.length || !req) return;
+  const emp = gE(req.empId) || {name:String(req.empId), dept:''};
+  const label = getLEAVE_TYPES()[req.type]?.label || req.type;
+  const range = req.fromDate===req.toDate ? fDate(req.fromDate) : fDate(req.fromDate)+' – '+fDate(req.toDate);
+  const halfTxt = parseFloat(req.days)===0.5 ? (req.halfPeriod==='pm' ? ' (afternoon)' : ' (morning)') : '';
+  const color = {Approved:'#059669','Recorded by HR':'#059669',Corrected:'#B45309'}[outcome] || '#DC2626';
+  const esc = v => String(v==null?'':v).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const subject = `Leave ${outcome.toLowerCase()} — ${emp.name} — ${label}, ${range}`;
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto">
+      <div style="background:#1E1445;padding:18px 24px;border-radius:8px 8px 0 0">
+        <h2 style="color:#C9A84C;margin:0;font-size:19px">SolentraHR</h2>
+        <p style="color:#CADCFC;margin:4px 0 0;font-size:13px">Leave notification</p>
+      </div>
+      <div style="background:#f9f9f9;padding:22px 24px;border:1px solid #e5e7eb;border-radius:0 0 8px 8px">
+        <p style="margin:0 0 14px;font-size:15px;font-weight:700;color:${color}">Leave ${esc(outcome.toLowerCase())}: ${esc(emp.name)}</p>
+        <table style="width:100%;font-size:13px;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;border-radius:8px">
+          <tr><td style="padding:7px 12px;color:#6b7280;width:130px">Employee</td><td style="padding:7px 12px">${esc(emp.name)}${emp.dept?' — '+esc(emp.dept):''}</td></tr>
+          <tr><td style="padding:7px 12px;color:#6b7280">Leave type</td><td style="padding:7px 12px">${esc(label)}</td></tr>
+          <tr><td style="padding:7px 12px;color:#6b7280">Period</td><td style="padding:7px 12px">${esc(range)}${halfTxt}</td></tr>
+          <tr><td style="padding:7px 12px;color:#6b7280">Days</td><td style="padding:7px 12px">${esc(req.days)}</td></tr>
+          <tr><td style="padding:7px 12px;color:#6b7280">Status</td><td style="padding:7px 12px;font-weight:600;color:${color}">${esc(outcome)}</td></tr>
+          <tr><td style="padding:7px 12px;color:#6b7280">By</td><td style="padding:7px 12px">${esc(CU?.name||req.hrApprovedBy||'SolentraHR')}</td></tr>
+          ${note?`<tr><td style="padding:7px 12px;color:#6b7280">Note</td><td style="padding:7px 12px">${esc(note)}</td></tr>`:''}
+        </table>
+        <p style="margin:16px 0 0;font-size:12px;color:#9ca3af">Automated notification from SolentraHR, sent to the leave notification address(es) in Company Settings.</p>
+      </div>
+    </div>`;
+  return sendEmail({to, subject, html, context:'Leave '+outcome.toLowerCase()+' — HR copy'});
 }
 
 async function submitEditLeave(reqId){
