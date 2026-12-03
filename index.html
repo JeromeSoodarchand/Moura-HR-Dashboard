@@ -20773,7 +20773,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761254';
+const _APP_VERSION='1780761255';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -26941,6 +26941,11 @@ function exportAnomaliesCSV(){
 }
 
 function renderAnomalyList(anomalies, date, dateTo){
+  // Values go into onclick="..." attributes. JSON.stringify("8419") is "8419"
+  // with double quotes, which closed the attribute: every Edit, Set clock-out,
+  // Add record and Save button rendered as onclick="anomalyEditRecord(" and did
+  // nothing at all. Escape them for the attribute. (v255)
+  const _q = v => JSON.stringify(v).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
   const body = document.getElementById('anomaly-body');
   if(!body) return;
   const _span = (dateTo && dateTo!==date) ? fDate(date)+' to '+fDate(dateTo) : fDate(date);
@@ -26985,11 +26990,11 @@ function renderAnomalyList(anomalies, date, dateTo){
       '<td>'+
         (canEdit() ?
           '<div style="display:flex;gap:4px;flex-wrap:wrap">'+
-          (a.rec && !a.rec.clockOut && a.type==='no_clockout' ? '<button class="btn btn-xs btn-primary" onclick="anomalyClockOut('+JSON.stringify(recId)+','+idx+')">Set clock-out</button>' : '')+
-          (a.type==='missing' ? '<button class="btn btn-xs btn-blue" onclick="anomalyAddRecord('+JSON.stringify(a.emp.id)+','+JSON.stringify(a.date)+','+idx+')">Add record</button>' : '')+
-          (a.rec ? '<button class="btn btn-xs" onclick="anomalyEditRecord('+JSON.stringify(recId)+','+idx+')">Edit</button>' : '')+
+          (a.rec && !a.rec.clockOut && a.type==='no_clockout' ? '<button class="btn btn-xs btn-primary" onclick="anomalyClockOut('+_q(recId)+','+idx+')">Set clock-out</button>' : '')+
+          (a.type==='missing' ? '<button class="btn btn-xs btn-blue" onclick="anomalyAddRecord('+_q(a.emp.id)+','+_q(a.date)+','+idx+')">Add record</button>' : '')+
+          (a.rec ? '<button class="btn btn-xs" onclick="anomalyEditRecord('+_q(recId)+','+idx+')">Edit</button>' : '')+
           '<input id="anom-note-'+idx+'" class="fi" placeholder="HR note…" style="width:140px;padding:4px 8px;font-size:12px" value="'+(a.rec?.notes||'').replace(/"/g,'&quot;')+'">'+
-          '<button class="btn btn-xs" onclick="anomalySaveNote('+JSON.stringify(recId)+','+idx+','+JSON.stringify(a.emp.id)+','+JSON.stringify(a.type)+','+JSON.stringify(a.date)+')">Save</button>'+
+          '<button class="btn btn-xs" onclick="anomalySaveNote('+_q(recId)+','+idx+','+_q(a.emp.id)+','+_q(a.type)+','+_q(a.date)+')">Save</button>'+
           '</div>'
         : '—')+
       '</td>'+
