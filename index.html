@@ -20773,7 +20773,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761253';
+const _APP_VERSION='1780761254';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -27017,9 +27017,33 @@ function renderAnomalyList(anomalies, date, dateTo){
     '</table></div>';
 }
 
+// The record behind an anomaly row. The actions used to look it up only in the
+// browser's local copy (localStorage), which silently stops saving once it is
+// full -- at MTI, with biometric data, it is -- so "Set clock-out" answered
+// "Record not found" for records that plainly exist. Look where the anomaly
+// list actually got it, then the page's records, then the database. (v254)
+async function _anomRecById(recId){
+  const k = String(recId);
+  const a = (_lastAnomalies||[]).find(x=>x.rec && String(x.rec.id)===k);
+  if(a) return a.rec;
+  const inPage = (_attendance||[]).find(r=>String(r.id)===k) || S.get('attendance',[]).find(r=>String(r.id)===k);
+  if(inPage) return inPage;
+  try{
+    const {data} = await _sb.from('attendance').select('*').eq('id', recId).limit(1);
+    if(data && data[0]){
+      const r = data[0];
+      return { id:r.id, empId:r.emp_id, date:r.date, clockIn:r.clock_in, clockOut:r.clock_out||null,
+        durationMinutes:(r.duration_minutes==null||r.duration_minutes==='')?null:parseInt(r.duration_minutes),
+        location:r.location||'', locationId:r.location_id||null, notes:r.notes||'',
+        lat:r.lat||null, lng:r.lng||null, geoStatus:r.geo_status||null, geoDistance:r.geo_distance||null,
+        companyId:r.company_id||_COMPANY_ID };
+    }
+  }catch(e){}
+  return null;
+}
+
 async function anomalyClockOut(recId, rowIdx){
-  const local = S.get('attendance',[]);
-  const rec = local.find(r=>String(r.id)===String(recId));
+  const rec = await _anomRecById(recId);
   if(!rec){ toast('Record not found.','error'); return; }
 
   const dateStr = document.getElementById('anom-date')?.value || todayStr();
@@ -27040,11 +27064,15 @@ async function anomalyClockOut(recId, rowIdx){
   rec.clockOut = co;
   rec.durationMinutes = mins;
   rec.notes = (rec.notes?rec.notes+' | ':'')+'Clock-out set by HR ('+CU.name+')';
-  const idx = local.findIndex(r=>String(r.id)===String(recId));
-  if(idx>=0) local[idx]=rec;
-  S.set('attendance', local);
   showLoader('Saving…');
   await dbSaveAttendance(rec);
+  // Prove it reached the database: dbSaveAttendance only logs a failed update.
+  try{
+    const {data:_chk} = await _sb.from('attendance').select('clock_out').eq('id', rec.id).limit(1);
+    if(!_chk || !_chk[0] || !_chk[0].clock_out){
+      hideLoader(); toast('The clock-out was not saved. Please refresh and try again, or contact IT.','error'); return;
+    }
+  }catch(e){}
   hideLoader();
   toast('Clock-out set: '+fmtTime(rec.clockOut)+' ('+fmtDuration(rec.durationMinutes)+')','success');
   dbAddAudit(CU.name,'Anomaly fix: set clock-out for '+gE(rec.empId)?.name+' on '+rec.date);
@@ -27094,9 +27122,20 @@ async function anomalyAddRecord(empId, date, rowIdx){
   runAnomalyCheck();
 }
 
-function anomalyEditRecord(recId, rowIdx){
-  // Open the standard attendance edit modal
-  openAttendanceEditModal(recId, ()=>runAnomalyCheck());
+// "Edit" on an anomaly row. This used to call openAttendanceEditModal(recId,
+// callback), whose arguments are (empId, dateFrom, dateTo): the record number
+// was taken for an employee number, so HR got "Employee not found" -- or, when
+// the record number happened to match an employee, that other person's
+// records. It now opens the single-record editor on the record itself. (v254)
+let _anomRefreshAfterEdit = false;
+async function anomalyEditRecord(recId, rowIdx){
+  const rec = await _anomRecById(recId);
+  if(!rec){ toast('Record not found.','error'); return; }
+  if(!(_attendance||[]).some(r=>String(r.id)===String(rec.id))){
+    _attendance = (_attendance||[]).concat([rec]);
+  }
+  _anomRefreshAfterEdit = true;
+  openSingleAttEditDirect(rec.id);
 }
 
 function openAttendanceEditModal(empId, dateFrom, dateTo, reviewIdx){
@@ -31641,6 +31680,7 @@ async function saveAttDirectEdit(recId, date, empId){
   if(!ciTime){ toast('Clock-in time is required.','error'); return; }
 
   let rec = (_attendance||[]).find(r=>String(r.id)===String(recId));
+  if(!rec && typeof _anomRecById==='function') rec = await _anomRecById(recId);
   if(!rec){ toast('Record not found.','error'); return; }
 
   // Captured before the overwrite: the balance consequence depends on whether
@@ -31685,6 +31725,7 @@ async function saveAttDirectEdit(recId, date, empId){
     toast(lv.msg ? 'Attendance updated. '+lv.msg : 'Attendance record updated.','success');
     dbAddAudit(CU.name,'Edited attendance for '+(gE(empId)?.name||empId)+' on '+date);
     notifyHROfAttendanceEdit(saved||rec,'edited',lv.msg).catch(()=>{});
+    if(_anomRefreshAfterEdit){ _anomRefreshAfterEdit = false; runAnomalyCheck(); }
     if(lv.changed){ _leaveRequests = await dbGetLeaveRequests(); }
     if(typeof renderAttTodayBoard==='function') renderAttTodayBoard();
     renderAttendanceReport();
