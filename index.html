@@ -20773,7 +20773,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761255';
+const _APP_VERSION='1780761256';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -31764,9 +31764,20 @@ function openAddAttRecordModal(prefEmpId, prefDate){
       </select>
     </div>
     <div class="fr">
-      <div class="fg"><label class="fl">Date *</label>
+      <div class="fg"><label class="fl">Date * <span style="font-weight:400;color:var(--text3)">(from)</span></label>
         <input class="fi" id="add-att-date" type="date" value="${_pDate}">
       </div>
+      <div class="fg"><label class="fl">To date <span style="font-weight:400;color:var(--text3)">(optional, for a range)</span></label>
+        <input class="fi" id="add-att-to" type="date" value="" max="${todayStr()}" onchange="_addAttRangeToggle()">
+      </div>
+    </div>
+    <div id="add-att-range-opts" style="display:none;background:var(--blue-light);border-radius:var(--radius);padding:10px 12px;font-size:12.5px;color:var(--blue-deep);margin-bottom:10px">
+      The same times are applied to every working day in the range. Public holidays, days off and days on approved leave are skipped.
+      <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+        <input type="checkbox" id="add-att-overwrite" checked> Overwrite days that already have a record
+      </label>
+    </div>
+    <div class="fr">
       <div class="fg"><label class="fl">Clock-in *</label>
         <input class="fi" id="add-att-ci" type="time" value="${getWorkingHoursSettings().workStart}">
       </div>
@@ -31787,7 +31798,7 @@ function openAddAttRecordModal(prefEmpId, prefDate){
     ${_attLeaveFieldsHtml('add-att', '', 'full')}
     <div class="mf">
       <button class="btn" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="submitAddAttRecord()">Add Record</button>
+      <button class="btn btn-primary" id="add-att-submit" onclick="submitAddAttRecord()">Add Record</button>
     </div>`;
   document.getElementById('mb').classList.add('open');
   _attLeaveToggle('add-att');
@@ -31805,6 +31816,8 @@ async function submitAddAttRecord(){
   if(!isInScope(empId) && !canEdit()){
     toast('You can only add records for your team.','error'); return;
   }
+  const _toDate = document.getElementById('add-att-to')?.value || '';
+  if(_toDate && _toDate !== date) return submitAddAttRange(empId, date, _toDate, ci, co, loc, notes);
   let _lvType = document.getElementById('add-att-leave-type')?.value || '';
   let _lvHalf = document.getElementById('add-att-leave-half')?.value || 'full';
   // Checked before the row is built, so a note naming a leave type can still
@@ -31850,6 +31863,137 @@ async function submitAddAttRecord(){
     toast('Save failed: '+(e.message||e),'error');
   }
 }
+// ── ADD / CHANGE ATTENDANCE OVER A DATE RANGE (v256) ────────────────────────
+// MTI HR (Esha, Dec 2026): records could only be added or corrected one day at
+// a time. With a To date, the same clock-in/out is applied to every working day
+// between the two dates for one employee. Public holidays, days off and days on
+// approved leave are skipped; a day that already has one worked record is
+// overwritten (in, out and duration only -- its location stays) unless HR
+// unticks the box; a day with two or more records is left for a single edit,
+// because there is no telling which of them the new times replace. Leave and
+// Permission days are not marked from here: those change the leave balance and
+// go through Apply Leave on behalf.
+const ATT_RANGE_MAX_DAYS = 62;
+function _addAttRangeToggle(){
+  const to = document.getElementById('add-att-to')?.value;
+  const from = document.getElementById('add-att-date')?.value;
+  const on = !!to && to !== from;
+  const box = document.getElementById('add-att-range-opts');
+  if(box) box.style.display = on ? 'block' : 'none';
+  const btn = document.getElementById('add-att-submit');
+  if(btn) btn.textContent = on ? 'Apply to range' : 'Add Record';
+}
+async function _attRecsForEmpRange(empId, from, to){
+  // Read from the database, never from the page's copy: at MTI the local copy
+  // is incomplete, and a day missing from it would get a second record. If the
+  // read fails the range is refused (null) rather than guessed.
+  const ids = [String(empId)];
+  const emp = gE(empId);
+  if(emp?.userId && String(emp.userId)!==String(empId) && !(_cache.emps||[]).some(e=>String(e.id)===String(emp.userId))) ids.push(String(emp.userId));
+  try{
+    let recs = [];
+    for(const id of ids){
+      const {data, error} = await _sb.from('attendance').select('*')
+        .eq('emp_id', id).gte('date', from).lte('date', to);
+      if(error) throw error;
+      recs = recs.concat((data||[]).map(rowToAtt));
+    }
+    return recs;
+  }catch(e){ console.error('[att range] read failed', e); return null; }
+}
+async function submitAddAttRange(empId, from, to, ci, co, loc, notes){
+  if(to < from){ toast('To date must be on or after the From date.','error'); return; }
+  if(to > todayStr()){ toast('The range cannot go past today.','error'); return; }
+  const dates = _attDatesBetween(from, to);
+  if(dates.length > ATT_RANGE_MAX_DAYS){ toast('Range too long: '+ATT_RANGE_MAX_DAYS+' days at most.','error'); return; }
+  if(_attRowKind(loc) !== 'real'){
+    toast('Leave or Permission cannot be marked over a range here. Use Apply Leave on behalf, which also deducts the balance.','error');
+    return;
+  }
+  if(co && !buildClockOut(new Date(from+'T'+ci+':00').toISOString(), co)){ toast('Clock-out time is not valid.','error'); return; }
+  const emp = gE(empId);
+  if(!emp){ toast('Employee not found.','error'); return; }
+  const overwrite = !!document.getElementById('add-att-overwrite')?.checked;
+
+  showLoader('Checking the range…');
+  let leaves = [], recs = [];
+  try{ leaves = await _attLeavesForReport(); recs = await _attRecsForEmpRange(empId, from, to); }
+  finally{ hideLoader(); }
+  if(!recs){ toast('Could not read the existing records for this range. Check the connection and try again.','error'); return; }
+
+  const plan = {add:[], update:[], skip:[]};
+  dates.forEach(d=>{
+    const st = _attDayStatus(emp, d, leaves);
+    if(!st){ plan.skip.push({d, why:'not employed'}); return; }
+    if(st.kind==='holiday' || st.kind==='off' || st.kind==='leave'){ plan.skip.push({d, why:st.label}); return; }
+    const day = recs.filter(r => r.date===d);
+    const real = day.filter(r => _attRowKind(r.location)==='real');
+    if(day.length && !real.length){ plan.skip.push({d, why:'marked as leave/permission'}); return; }
+    if(real.length > 1){ plan.skip.push({d, why:real.length+' records — edit individually'}); return; }
+    if(real.length === 1){
+      if(overwrite) plan.update.push({d, rec:real[0]}); else plan.skip.push({d, why:'already has a record'});
+      return;
+    }
+    plan.add.push({d});
+  });
+  if(!plan.add.length && !plan.update.length){
+    toast('Nothing to change: '+plan.skip.length+' day(s) skipped ('+[...new Set(plan.skip.map(x=>x.why))].join(', ')+').','error');
+    return;
+  }
+  const skipTxt = plan.skip.length ? '\n\nSkipped '+plan.skip.length+':\n'+plan.skip.slice(0,12).map(x=>'  '+fDate(x.d)+' — '+x.why).join('\n')+(plan.skip.length>12?'\n  …':'') : '';
+  if(!confirm(emp.name+' — '+fDate(from)+' to '+fDate(to)+'\n'+ci+' to '+(co||'(open)')+
+      '\n\nNew records: '+plan.add.length+'\nRecords overwritten: '+plan.update.length+skipTxt+'\n\nApply?')) return;
+
+  showLoader('Saving '+(plan.add.length+plan.update.length)+' day(s)…');
+  let added=0, updated=0; const failed=[];
+  const byWho = notes || ('Manual record added by '+CU.name+' (date range)');
+  const _base = Date.now();
+  for(let i=0;i<plan.add.length;i++){
+    const d = plan.add[i].d;
+    const ciISO = new Date(d+'T'+ci+':00').toISOString();
+    const coISO = co ? buildClockOut(ciISO, co) : null;
+    const rec = { id:_base+i, empId, date:d, clockIn:ciISO, clockOut:coISO,
+      durationMinutes: coISO ? calcDuration(ciISO, coISO) : null,
+      location: loc||'Manual entry', notes: byWho };
+    try{
+      const {error} = await _sb.from('attendance').insert(attToRow(rec));
+      if(error) throw error;
+      _attendance = [...(_attendance||[]), rec]; _attTodayUpsert(rec);
+      added++;
+    }catch(e){ failed.push(fDate(d)+': '+(e.message||e)); }
+  }
+  for(const u of plan.update){
+    const d = u.d;
+    const ciISO = new Date(d+'T'+ci+':00').toISOString();
+    const coISO = co ? buildClockOut(ciISO, co) : null;
+    const patch = { clock_in:ciISO, clock_out:coISO,
+      duration_minutes: coISO ? calcDuration(ciISO, coISO) : null,
+      notes: (u.rec.notes ? u.rec.notes+' | ' : '')+'Times set by '+CU.name+' (date range)' };
+    try{
+      const {error} = await _sb.from('attendance').update(patch).eq('id', u.rec.id);
+      if(error) throw error;
+      // An update the database refuses comes back with no error, so read it back.
+      const {data:chk} = await _sb.from('attendance').select('clock_in').eq('id', u.rec.id).limit(1);
+      if(!chk || !chk[0] || new Date(chk[0].clock_in).getTime() !== new Date(ciISO).getTime()) throw new Error('not saved');
+      const fresh = {...u.rec, clockIn:ciISO, clockOut:coISO, durationMinutes:patch.duration_minutes, notes:patch.notes};
+      _attendance = (_attendance||[]).map(r => String(r.id)===String(u.rec.id) ? fresh : r);
+      updated++;
+    }catch(e){ failed.push(fDate(d)+': '+(e.message||e)); }
+  }
+  hideLoader();
+  try{ const la = S.get('attendance',[]); S.set('attendance', la); }catch(e){}
+  dbAddAudit(CU.name, 'Attendance date range for '+emp.name+' '+from+' to '+to+' ('+ci+'–'+(co||'open')+'): '+added+' added, '+updated+' overwritten, '+plan.skip.length+' skipped'+(failed.length?', '+failed.length+' failed':''));
+  if(added+updated) notifyHROfAttendanceEdit({empId, date:from+' to '+to}, 'set over a date range ('+added+' added, '+updated+' changed)', '').catch(()=>{});
+  if(failed.length){
+    toast('Saved '+(added+updated)+' day(s). Not saved: '+failed.join('; '),'error');
+  } else {
+    closeModal();
+    toast(added+' added, '+updated+' overwritten'+(plan.skip.length?', '+plan.skip.length+' skipped':'')+'.','success');
+  }
+  if(typeof renderAttTodayBoard==='function') renderAttTodayBoard();
+  renderAttendanceReport();
+}
+
 function isHODMode(){
   if(!CU || CU.role==='admin'||CU.role==='hr') return false;
   const hodEmp = _findHodEmp();
