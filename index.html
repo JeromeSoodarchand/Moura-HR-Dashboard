@@ -17678,6 +17678,10 @@ function openModal(type,pid,pid2){
         <div style="font-size:11.5px;color:var(--text3);margin-top:4px">
           <strong>Tier 1</strong> — Kiosk tablet only · <strong>Tier 2</strong> — Kiosk + mobile QR scan · <strong>Tier 3</strong> — HODs with full platform access · <strong>Auto</strong> — no clocking action required; set their hours below
         </div>
+        ${emp&&emp.id!=null?`<label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="fnoscan" data-loaded="0" style="margin-top:2px">
+          <span><strong>Clock in without scanning</strong> — for Tier 2/3: the location buttons clock in directly, with no QR scan (e.g. on a laptop). The device's location is still recorded where the browser allows it.</span>
+        </label>`:''}
       </div>
       <div class="fg"><label class="fl">Shift</label>
         <select class="fs" id="fshift">
@@ -18027,6 +18031,8 @@ function openModal(type,pid,pid2){
       if(empForModal?.clockMode) cm.value = empForModal.clockMode;
       _initClockModeSchedule(cm, empForModal);
     }
+    const _ns = document.getElementById('fnoscan');
+    if(_ns && empForModal) _noScanList().then(l=>{ _ns.checked = l.includes(String(empForModal.id)); _ns.dataset.loaded='1'; });
     // Render fingerprint status — works for both view and edit profile
     if(typeof pid !== 'undefined' && pid){
       const fpEl = document.getElementById('fp-section-'+pid);
@@ -18289,6 +18295,8 @@ function submitEdit(id){
   // If blank — keep existing pinHash
   const cmEl2=document.getElementById('fclockmode');
   if(cmEl2) emp.clockMode=cmEl2.value||'kiosk';
+  const _nsEl=document.getElementById('fnoscan');
+  if(_nsEl && _nsEl.dataset.loaded==='1') _setNoScan(emp.id, _nsEl.checked).catch(()=>{});
   // Save self-clocking schedule if applicable
   const _sched = _readClockModeSchedule();
   if(Object.keys(_sched).length){ emp.workStart=_sched.workStart; emp.workEnd=_sched.workEnd; emp.workDays=_sched.workDays; }
@@ -20773,7 +20781,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761256';
+const _APP_VERSION='1780761258';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -25766,6 +25774,8 @@ async function showEmployeeClockInScreen(user){
   // Request Leave off the bottom of the screen, which is what they actually
   // came here for.
   const clocksInApp = empClockMode !== 'kiosk';
+  const noScan = clocksInApp && !!emp && (await _noScanList()).includes(String(emp.id));
+  const _clockFn = noScan ? 'empNoScanClockIn' : 'mobileQRClockIn';
   const isHODClockMode = empClockMode==='hod'||user.role==='manager';
   const cs = getSettings();
   const logoSrc = cs.logoDataUrl||(cs.logoB64?'data:'+(cs.logoMime||'image/png')+';base64,'+cs.logoB64:'');
@@ -25839,20 +25849,20 @@ async function showEmployeeClockInScreen(user){
             No locations configured. Contact your HR administrator.
           </div>`:
           _attLocations.length===1?`
-          <button onclick="mobileQRClockIn('${emp?.id||user.id}','${locId}','${locName}')"
+          <button onclick="${_clockFn}('${emp?.id||user.id}','${locId}','${locName}')"
             style="padding:18px;background:var(--green);color:#fff;border:none;border-radius:12px;font-size:17px;font-weight:600;cursor:pointer;font-family:inherit;display:flex;align-items:center;justify-content:center;gap:10px;width:100%">
-            <span style="font-size:24px">📷</span> Scan QR Code to Clock In
+            <span style="font-size:24px">${noScan?'🟢':'📷'}</span> ${noScan?'Clock In':'Scan QR Code to Clock In'}
           </button>
 `:
           `<div style="font-size:13px;font-weight:500;margin-bottom:8px;color:var(--text2)">Select location:</div>
           ${_attLocations.map(l=>`
-            <button onclick="mobileQRClockIn('${emp?.id||user.id}','${l.id}','${l.name}')"
+            <button onclick="${_clockFn}('${emp?.id||user.id}','${l.id}','${l.name}')"
               style="padding:16px;background:#fff;color:var(--text);border:1px solid var(--border);border-radius:12px;font-size:14px;cursor:pointer;font-family:inherit;text-align:left;display:flex;justify-content:space-between;align-items:center;width:100%">
               <div>
                 <div style="font-weight:600">${l.name}</div>
                 ${l.address?'<div style=\'font-size:11px;color:var(--text3);margin-top:2px\'>'+l.address+'</div>':''}
               </div>
-              <span style="font-size:22px;margin-left:12px">📷</span>
+              <span style="font-size:${noScan?'13px;font-weight:600;color:var(--green)':'22px'};margin-left:12px">${noScan?'Clock in':'📷'}</span>
             </button>`).join('')}`
         }
       </div>
@@ -25892,13 +25902,60 @@ function openFullHRPlatform(){
   SS.set('hrPlatform', true);
 }
 
+// ── CLOCK IN WITHOUT SCANNING (v257) ─────────────────────────────────────────
+// MTI, Dec 2026: Marie Vierginia RANGASAMY clocks from a laptop, where scanning
+// a printed QR card with the webcam is impractical. HR can tick "Clock in
+// without scanning" on an employee; for them the location buttons on the clock
+// screen clock in directly. Kept per company in company_settings under
+// clockNoScanEmps (a JSON list of employee ids) so no table changes. The record
+// is marked "Web clock-in (no scan)" so HR can tell it from a scanned one, and
+// the browser's location is still captured and geofenced as for a QR clock-in.
+async function _noScanList(){
+  try{
+    const v = await dbGetSetting('clockNoScanEmps');
+    const a = v ? JSON.parse(v) : [];
+    return Array.isArray(a) ? a.map(String) : [];
+  }catch(e){ return []; }
+}
+async function _setNoScan(empId, on){
+  const l = await _noScanList();
+  const k = String(empId), has = l.includes(k);
+  if(on === has) return;
+  const next = on ? [...l, k] : l.filter(x=>x!==k);
+  await dbSetSetting('clockNoScanEmps', JSON.stringify(next));
+  dbAddAudit(CU?.name||'HR', (on?'Allowed':'Removed')+' clock-in without scanning for '+(gE(empId)?.name||empId)).catch(()=>{});
+}
+async function empNoScanClockIn(empId, locationId, locationName){
+  if(!confirm('Clock in at '+locationName+' now?')) return;
+  try{
+    // Without a scan, the location fix is the only proof of where the clock-in
+    // happened, so it is taken first and the clock-in is refused without one
+    // (v258). A laptop has no GPS chip: the precise request can time out, so a
+    // second, ordinary request (Wi-Fi based) is tried before giving up.
+    showLoader('Getting your location…');
+    let fix = await getGPSLocation({precise:true});
+    if(!fix || !fix.coords) fix = await getGPSLocation({precise:false});
+    if(!fix || !fix.coords){
+      hideLoader();
+      toast('Your location is needed to clock in without scanning. Allow Location for this site in your browser (the icon left of the address bar), then try again.','error');
+      return;
+    }
+    showLoader('Clocking in…');
+    const rec = await empClockIn(empId, locationId, locationName, 'Web clock-in (no scan) | GPS '+fix.coords.lat+','+fix.coords.lng+(fix.coords.acc!=null?' ±'+fix.coords.acc+'m':''), fix);
+    hideLoader();
+    if(rec) toast('Clocked in at '+locationName+'.','success');
+  }catch(e){ hideLoader(); toast('Clock-in failed. Try again.','error'); }
+  showEmployeeClockInScreen(CU);
+}
+
 // Guards against a second clock-in submitted while the first is still in
 // flight. Sassee SONOO opened two shifts 2.4 seconds apart on 6 Oct -- a double
 // tap on Confirm, with neither request finished, so no cache or database read
 // could have seen the other. A lock is the only thing that catches that.
 let _clockInFlight = null;
 
-async function empClockIn(empId, locationId, locationName){
+async function empClockIn(empId, locationId, locationName, howNote, preFix){
+  const _how = howNote || 'QR clock-in';
   const _lockKey = String(empId);
   if(_clockInFlight === _lockKey){
     toast('Clock-in already in progress…','error');
@@ -25917,14 +25974,14 @@ async function empClockIn(empId, locationId, locationName){
       locationId: String(locationId),
       durationMinutes: null,
       lat: null, lng: null,
-      notes: 'QR clock-in'
+      notes: _how
     };
     const saved = await dbSaveAttendance(rec);
     if(saved) rec.id = saved.id||rec.id;
     if(!_attendance) _attendance=[];
     _attendance.push(rec);
-    // Update GPS in background
-    getGPSLocation({precise:true}).then(({coords,address})=>{
+    // Update GPS in background (or use the fix taken before clocking, v258)
+    (preFix ? Promise.resolve(preFix) : getGPSLocation({precise:true})).then(({coords,address})=>{
       const g = applyGeofence(rec, coords);
       if(g.status==='out') toast('Clocked in, but you are '+g.distance+'m from '+g.name+'. Flagged for HR.','error');
       // Until now this was silent: the fix is fetched after the record is saved,
@@ -25934,7 +25991,7 @@ async function empClockIn(empId, locationId, locationName){
       else if(g.status==='low_acc') toast('Clocked in at '+rec.location+'. This device could not confirm the location, so HR will see it as unverified.','info');
       if(!coords && !address && g.status==='unfenced') return;
       rec.lat=coords?coords.lat:null; rec.lng=coords?coords.lng:null;
-      if(address && gpsFixIsPrecise(coords)){rec.location=address;rec.notes=(rec.notes?rec.notes+' | ':'')+'QR clock-in | '+address;}
+      if(address && gpsFixIsPrecise(coords)){rec.location=address;rec.notes=(rec.notes?rec.notes+' | ':'')+(preFix?'':_how+' | ')+address;}
       const la=S.get('attendance',[]);
       const idx=la.findIndex(r=>String(r.id)===String(rec.id));
       if(idx>=0){la[idx]=rec;S.set('attendance',la);}
