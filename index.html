@@ -14119,7 +14119,18 @@ const getEmps=()=>_cache.emps.length?_cache.emps:[];
 const getEvts=()=>_cache.evts.length?_cache.evts:getData('events');
 const getTrProgs=()=>_cache.progs.length?_cache.progs:getData('trainingPrograms');
 const getTrAsgn=()=>_cache.asgn.length?_cache.asgn:getData('trainingAssignments');
-const getUsers=()=>(_userCache&&_userCache.length)?_userCache:S.get('users',[]);
+// Active accounts first (v259). After the one-account-per-employee clean-up
+// (1 Dec 2026) many employees keep disabled duplicate accounts with lower ids.
+// Every lookup that does getUsers().find(u => u.empId === …) took the first
+// match -- the disabled one -- so PIN sign-in said "Account is disabled" to
+// people whose real account is active (Vimal BEEPUN, 9 Dec; 38 people across
+// CSS, MTI and Valere). Ordering active accounts first fixes every such lookup
+// at once without deleting anything; the order is otherwise kept as it was.
+const getUsers=()=>{
+  const l=(_userCache&&_userCache.length)?_userCache:S.get('users',[]);
+  if(!Array.isArray(l)) return [];
+  return [...l.filter(u=>u&&u.active!==false), ...l.filter(u=>u&&u.active===false)];
+};
 const getAudit=()=>S.get('audit',[]);
 
 const saveEmps=v=>saveData('employees',v);
@@ -20781,7 +20792,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761258';
+const _APP_VERSION='1780761259';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
