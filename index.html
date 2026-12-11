@@ -13023,7 +13023,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
                 <div class="ch"><span class="ct">Leave on Behalf of an Employee</span><span style="display:flex;align-items:center;gap:10px"><span style="font-size:12px;color:var(--text3)">For any employee &middot; recorded as approved straight away</span><button class="btn btn-sm" onclick="openBulkLeaveModal()" title="One day off for many employees at once, e.g. a company closure">&#128101; Bulk leave</button></span></div>
                 <div class="cb">
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
-                    <div class="fg"><label class="fl">Employee</label><select class="fs" id="kiosk-leave-emp"><option value="">— Select employee —</option></select></div>
+                    <div class="fg"><label class="fl">Employee</label><select class="fs" id="kiosk-leave-emp" onchange="_kioskLeaveTypesFor()"><option value="">— Select employee —</option></select></div>
                     <div class="fg"><label class="fl">Leave type</label><select class="fs" id="kiosk-leave-type" onchange="onKioskLeaveTypeChange()"></select></div>
                     <div class="fg"><label class="fl">From date</label><input class="fi" id="kiosk-leave-from" type="date"></div>
                     <div class="fg"><label class="fl">To date</label><input class="fi" id="kiosk-leave-to" type="date"></div>
@@ -18343,8 +18343,12 @@ function submitEdit(id){
     // Update HR account role if HOD status changed
   const linkedUser = getUsers().find(u=>u.empId&&String(u.empId)===String(id));
   if(linkedUser){
+    // Only switch between employee (viewer) and HOD (manager). Every edit of an
+    // HR or admin person's employee record used to reset their account to
+    // viewer -- Esha GANGARAM (MTI HR) lost HR access three times this way,
+    // each time she saved her own profile (fixed v264).
     const newRole = (emp.isHOD||emp.isSeniorHOD)?'manager':'viewer';
-    if(linkedUser.role!==newRole){
+    if(['viewer','manager'].includes(linkedUser.role) && linkedUser.role!==newRole){
       linkedUser.role=newRole;
       dbSaveUser(linkedUser).catch(()=>{});
     }
@@ -20797,7 +20801,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761261';
+const _APP_VERSION='1780761264';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -30677,6 +30681,19 @@ function renderLeaveTable(){
   if(statusF) list=list.filter(r=>r.status===statusF);
   if(deptF)   list=list.filter(r=>(gE(r.empId)?.dept||'')===deptF);
   if(searchF) list=list.filter(r=>(gE(r.empId)?.name||'').toLowerCase().includes(searchF));
+  // Current month by default (v263, MTI HR): the table opened on every request
+  // ever made. The dates are filled once per page load, so HR can change them
+  // or press Clear to see everything.
+  const _fEl = document.getElementById('leave-filter-from'), _tEl = document.getElementById('leave-filter-to');
+  if(_fEl && _tEl && !_fEl.dataset.defaulted){
+    _fEl.dataset.defaulted = '1';
+    if(!_fEl.value && !_tEl.value){
+      const n = new Date(), y = n.getFullYear(), m = n.getMonth();
+      const pad = v => String(v).padStart(2,'0');
+      _fEl.value = y+'-'+pad(m+1)+'-01';
+      _tEl.value = y+'-'+pad(m+1)+'-'+pad(new Date(y, m+1, 0).getDate());
+    }
+  }
   const fromF = document.getElementById('leave-filter-from')?.value||'';
   const toF   = document.getElementById('leave-filter-to')?.value||'';
   if(fromF) list=list.filter(r=>r.toDate>=fromF);
@@ -30929,6 +30946,15 @@ function populateKioskLeaveEmpSelect(){
   sel.innerHTML = '<option value="">— Select employee —</option>' +
     emps.map(e=>'<option value="'+e.id+'">'+e.name+' — '+(e.dept||'')+'</option>').join('');
   if(keep && emps.some(e=>String(e.id)===String(keep))) sel.value = keep;
+  onKioskLeaveTypeChange();
+}
+function _kioskLeaveTypesFor(){
+  const kls = document.getElementById('kiosk-leave-type');
+  if(!kls) return;
+  const empId = document.getElementById('kiosk-leave-emp')?.value || '';
+  const wanted = kls.value;
+  kls.innerHTML = leaveTypeOptionsFor(empId, wanted);
+  if(wanted && kls.value !== wanted) kls.selectedIndex = 0;
   onKioskLeaveTypeChange();
 }
 function onKioskLeaveTypeChange(){
@@ -32368,9 +32394,10 @@ function saveLeaveType(i){
 function populateLeaveTypeSelects(){
   const types = Object.entries(getLEAVE_TYPES());
   const opts  = types.map(([k,v])=>`<option value="${k}">${v.label}</option>`).join('');
-  // Kiosk leave type
-  const kls = document.getElementById('kiosk-leave-type');
-  if(kls) kls.innerHTML = opts;
+  // Leave on behalf: the same list as the Request Leave form for the selected
+  // employee (v262). It used to list every type for everyone, so it showed
+  // Menstrual Leave for employees the Request Leave form hides it from.
+  _kioskLeaveTypesFor();
   // Leave request modal type (if open)
   const lvm = document.getElementById('lv-type');
   if(lvm && !lvm.options.length) lvm.innerHTML = opts;
