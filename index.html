@@ -13020,7 +13020,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 <!-- Kiosk Leave — Admin/HR only -->
       <div id="kiosk-leave-section">
         <div class="card" style="margin-top:14px">
-                <div class="ch"><span class="ct">Leave on Behalf of an Employee</span><span style="font-size:12px;color:var(--text3)">For any employee &middot; recorded as approved straight away</span></div>
+                <div class="ch"><span class="ct">Leave on Behalf of an Employee</span><span style="display:flex;align-items:center;gap:10px"><span style="font-size:12px;color:var(--text3)">For any employee &middot; recorded as approved straight away</span><button class="btn btn-sm" onclick="openBulkLeaveModal()" title="One day off for many employees at once, e.g. a company closure">&#128101; Bulk leave</button></span></div>
                 <div class="cb">
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
                     <div class="fg"><label class="fl">Employee</label><select class="fs" id="kiosk-leave-emp"><option value="">— Select employee —</option></select></div>
@@ -20797,7 +20797,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761260';
+const _APP_VERSION='1780761261';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -30982,6 +30982,140 @@ async function submitKioskLeave(){
       ', '+days+' day(s)'+(isHalf ? ' ('+(half==='pm'?'afternoon':'morning')+')' : ''));
     renderLeave();
   }catch(e){ hideLoader(); toast('Error: '+(e.message||e),'error'); }
+}
+
+// ── BULK LEAVE (v261) ─────────────────────────────────────────────────────────
+// MTI, Dec 2026: the office closes on 24 December, which is not a public
+// holiday. Everyone takes the day as Local leave (employer_local); anyone with
+// no Local leave left gets Special leave instead. Roster staff work that day.
+// HR previously had to record each person one by one through Leave on Behalf.
+//
+// One date, many employees. The list is built first and shown for review: each
+// row gets Local leave when the employee's stored Local balance covers the day,
+// otherwise Special leave, and HR can change the type or untick anyone. Rows
+// that must not be recorded are listed with the reason (already on leave, not a
+// working day for them, roster staff). Applying records each one exactly as
+// Leave on Behalf does -- approved request, balance deducted, Leave row in
+// attendance -- with no per-person email, and one audit entry for the run.
+//
+// The Local balance is read from the database, not from getEmpBalance(): that
+// helper reports 22 days for an employee with no balance row at all, which
+// would hand Local leave to people who have never been given any.
+let _bulkLeaveRows = [];
+function _isRosterEmp(e){
+  const wd = Array.isArray(e.workDays) ? e.workDays : (()=>{ try{ return JSON.parse(e.workDays||'[]'); }catch(x){ return []; } })();
+  return /roster/i.test(e.shiftName||'') || (Array.isArray(wd) && wd.length===7);
+}
+function openBulkLeaveModal(){
+  const depts = getDepts();
+  const tomorrow = (()=>{ const d=new Date(); d.setDate(d.getDate()+1); return d.toISOString().slice(0,10); })();
+  const mb = document.getElementById('mbox');
+  mb.className = 'modal-box wide';
+  mb.innerHTML = `
+    <div class="modal-title"><span>&#128101; Bulk leave</span><button class="modal-close" onclick="closeModal()">&#x2715;</button></div>
+    <div style="font-size:12.5px;color:var(--text3);margin-bottom:12px">One day off for many employees at once (e.g. a company closure). Employees with enough ${getLEAVE_TYPES().employer_local?.label||'Local leave'} get it; the others get ${getLEAVE_TYPES().special?.label||'Special Leave'}. Review the list before applying.</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">
+      <div class="fg"><label class="fl">Date *</label><input class="fi" id="bulk-lv-date" type="date" value="${tomorrow}"></div>
+      <div class="fg"><label class="fl">Department</label><select class="fs" id="bulk-lv-dept"><option value="">All departments</option>${depts.map(d=>`<option>${d}</option>`).join('')}</select></div>
+      <div class="fg"><label class="fl">Reason</label><input class="fi" id="bulk-lv-reason" value="Office closed"></div>
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin:4px 0 10px;cursor:pointer"><input type="checkbox" id="bulk-lv-skiproster" checked> Leave out roster staff (they work that day)</label>
+    <button class="btn btn-primary btn-sm" onclick="buildBulkLeaveList()">Build list</button>
+    <div id="bulk-lv-list" style="margin-top:12px"></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-primary" id="bulk-lv-apply" style="display:none" onclick="applyBulkLeave()">Apply</button></div>`;
+  document.getElementById('mb').classList.add('open');
+}
+async function buildBulkLeaveList(){
+  const date = document.getElementById('bulk-lv-date')?.value;
+  const dept = document.getElementById('bulk-lv-dept')?.value || '';
+  const skipRoster = !!document.getElementById('bulk-lv-skiproster')?.checked;
+  if(!date){ toast('Pick a date.','error'); return; }
+  const box = document.getElementById('bulk-lv-list');
+  box.innerHTML = '<div style="font-size:13px;color:var(--text3)">Checking balances and existing leave…</div>';
+  const emps = getEmps().filter(e => e.status!=='offboarded' && (!dept || e.dept===dept))
+    .sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  const ids = emps.map(e=>String(e.id));
+  let bal = {}, onLeave = new Set();
+  try{
+    const {data, error} = await _sb.from('leave_balances').select('emp_id, employer_local').in('emp_id', ids);
+    if(error) throw error;
+    (data||[]).forEach(r => { bal[String(r.emp_id)] = r.employer_local; });
+    const lr = await _sb.from('leave_requests').select('emp_id, type, half_period')
+      .in('emp_id', ids).in('status',['pending','approved']).lte('from_date', date).gte('to_date', date);
+    if(lr.error) throw lr.error;
+    (lr.data||[]).forEach(r => onLeave.add(String(r.emp_id)));
+  }catch(e){
+    box.innerHTML = '<div style="color:var(--red);font-size:13px">Could not read balances or existing leave. Check the connection and try again.</div>';
+    return;
+  }
+  const LOC = 'employer_local', SPE = 'special';
+  _bulkLeaveRows = emps.map(e => {
+    const k = String(e.id);
+    const loc = (bal[k]===undefined || bal[k]===null || bal[k]==='') ? null : parseFloat(bal[k]);
+    let skip = '';
+    if(skipRoster && _isRosterEmp(e)) skip = 'Roster staff';
+    else if(onLeave.has(k)) skip = 'Already on leave that day';
+    else if(!countWorkingDays(date, date, e.id)) skip = 'Not a working day for them';
+    return { empId:e.id, name:e.name, dept:e.dept||'', loc, type:(loc!==null && loc>=1) ? LOC : SPE, include: !skip, skip };
+  });
+  const T = getLEAVE_TYPES();
+  const opts = Object.entries(T).filter(([k])=>!['permission'].includes(k));
+  const nLoc = _bulkLeaveRows.filter(r=>r.include&&r.type===LOC).length, nSpe = _bulkLeaveRows.filter(r=>r.include&&r.type===SPE).length;
+  box.innerHTML = `
+    <div style="font-size:12.5px;margin-bottom:8px"><strong id="bulk-lv-count">${nLoc+nSpe}</strong> to record — ${nLoc} ${T[LOC]?.label||LOC}, ${nSpe} ${T[SPE]?.label||SPE}; ${_bulkLeaveRows.filter(r=>r.skip).length} left out.</div>
+    <div style="max-height:380px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius)">
+    <table style="width:100%;font-size:12.5px"><thead><tr><th style="width:28px"><input type="checkbox" checked onchange="_bulkLeaveAll(this.checked)"></th><th>Employee</th><th>Department</th><th>${T[LOC]?.label||'Local'} left</th><th>Leave type</th></tr></thead>
+    <tbody>${_bulkLeaveRows.map((r,i)=>`<tr style="${r.skip?'color:var(--text3)':''}">
+      <td>${r.skip?'':`<input type="checkbox" ${r.include?'checked':''} onchange="_bulkLeaveRows[${i}].include=this.checked;_bulkLeaveCount()">`}</td>
+      <td>${r.name}</td><td>${r.dept}</td><td>${r.loc===null?'<span style="color:var(--text3)">not set</span>':r.loc}</td>
+      <td>${r.skip?`<em>${r.skip}</em>`:`<select class="fs" style="padding:3px 6px;font-size:12px" onchange="_bulkLeaveRows[${i}].type=this.value">${opts.map(([k,v])=>`<option value="${k}" ${k===r.type?'selected':''}>${v.label}</option>`).join('')}</select>`}</td>
+    </tr>`).join('')}</tbody></table></div>`;
+  document.getElementById('bulk-lv-apply').style.display = '';
+}
+function _bulkLeaveCount(){ const el=document.getElementById('bulk-lv-count'); if(el) el.textContent=_bulkLeaveRows.filter(r=>r.include&&!r.skip).length; }
+function _bulkLeaveAll(on){
+  _bulkLeaveRows.forEach(r=>{ if(!r.skip) r.include=on; });
+  document.querySelectorAll('#bulk-lv-list tbody input[type=checkbox]').forEach(c=>c.checked=on);
+  _bulkLeaveCount();
+}
+async function applyBulkLeave(){
+  const date = document.getElementById('bulk-lv-date')?.value;
+  const reason = document.getElementById('bulk-lv-reason')?.value || 'Office closed';
+  const rows = _bulkLeaveRows.filter(r=>r.include && !r.skip);
+  if(!date || !rows.length){ toast('Nobody selected.','error'); return; }
+  const T = getLEAVE_TYPES();
+  const byType = {}; rows.forEach(r=>{ byType[r.type]=(byType[r.type]||0)+1; });
+  if(!confirm('Record leave on '+fDate(date)+' for '+rows.length+' employee(s)?\n\n'+
+    Object.entries(byType).map(([k,n])=>'  '+(T[k]?.label||k)+': '+n).join('\n')+'\n\nBalances are deducted and attendance is marked. No emails are sent.')) return;
+  const ok=[], failed=[];
+  const base = Date.now();
+  for(let i=0;i<rows.length;i++){
+    const r = rows[i];
+    showLoader('Recording '+(i+1)+' of '+rows.length+'…');
+    try{
+      const overlap = await findOverlappingLeave(r.empId, date, date, null);
+      if(overlap){ failed.push(r.name+': already has leave that day'); continue; }
+      const nowIso = new Date().toISOString();
+      const req = { id: base+i, empId:r.empId, type:r.type, fromDate:date, toDate:date, days:1, reason,
+        halfPeriod:null, status:'approved', hodStatus:'approved', hodApprovedBy:CU.name, hodApprovedAt:nowIso,
+        hrStatus:'approved', hrApprovedBy:CU.name, hrApprovedAt:nowIso, reviewedBy:CU.name,
+        reviewNote:'Bulk leave recorded by HR', createdAt:nowIso, submittedByHR:true };
+      const saved = await dbSaveLeaveRequest(req);
+      const rec = saved || req;
+      _leaveRequests.unshift(rec);
+      await deductLeaveBalance(rec);
+      await createLeaveAttendanceRecords(rec).catch(()=>{});
+      ok.push(r);
+    }catch(e){ failed.push(r.name+': '+(e.message||e)); }
+  }
+  hideLoader();
+  const okBy = {}; ok.forEach(r=>{ okBy[r.type]=(okBy[r.type]||0)+1; });
+  dbAddAudit(CU.name, 'Bulk leave on '+date+' ('+reason+'): '+ok.length+' recorded — '+
+    Object.entries(okBy).map(([k,n])=>(T[k]?.label||k)+' '+n).join(', ')+(failed.length?'; '+failed.length+' not recorded':''));
+  closeModal();
+  if(failed.length) toast(ok.length+' recorded. Not recorded: '+failed.join('; '),'error');
+  else toast(ok.length+' employee(s) recorded for '+fDate(date)+'.','success');
+  if(typeof renderLeave==='function') renderLeave();
 }
 
 // ── WHATSAPP HOD NOTIFICATION ────────────────────────────────────────────────
