@@ -17104,7 +17104,18 @@ function quickComplete(id){
 
 // ─── OFFBOARDING ─────────────────────────────────────────────────────────────
 function renderOffboarding(){
-  const off=getScopedEmps().filter(e=>e.status==='offboarded');
+  // getScopedEmps() leaves offboarded people out by design, so filtering it for
+  // 'offboarded' always gave an empty list -- MTI HR offboarded three people
+  // and saw none of them here (fixed v267). HR and admin see every offboarded
+  // employee; an HOD sees those who reported to them or sat in their department.
+  const _allOff = getEmps().filter(e=>e.status==='offboarded');
+  let off = _allOff;
+  if(CU && CU.role!=='admin' && CU.role!=='hr'){
+    const me = (typeof _findHodEmp==='function') ? _findHodEmp() : null;
+    const myName = me?.name || CU.name, myDept = me?.dept || null;
+    off = _allOff.filter(e => e.manager===myName || (myDept && e.dept===myDept));
+  }
+  off.sort((a,b)=>String(b.lastDay||'').localeCompare(String(a.lastDay||'')));
   document.getElementById('off-tbody').innerHTML=off.map(emp=>{
     const c=aColor(emp.name),cl=emp.offChecklist||{},done=Object.values(cl).filter(Boolean).length,tot=Object.keys(cl).length;
     return`<tr>
@@ -20809,7 +20820,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761266';
+const _APP_VERSION='1780761267';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
