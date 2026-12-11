@@ -20809,7 +20809,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761265';
+const _APP_VERSION='1780761266';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -31112,6 +31112,27 @@ function _bulkLeaveAll(on){
   document.querySelectorAll('#bulk-lv-list tbody input[type=checkbox]').forEach(c=>c.checked=on);
   _bulkLeaveCount();
 }
+// Each employee is told (v266): the in-app notification they see on their next
+// sign-in, plus the usual approval email when they have an address. HR's own
+// copy is deliberately not sent per person -- one run would put a hundred
+// identical mails in the HR mailbox; the audit entry records the run instead.
+async function _bulkLeaveNotify(req, reason){
+  const emp = gE(req.empId);
+  if(!emp) return false;
+  const label = getLEAVE_TYPES()[req.type]?.label || req.type;
+  let ok = false;
+  try{
+    await dbSaveNotification({
+      empId: req.empId, kind: 'leave_approved',
+      title: '✅ ' + label + ' recorded — ' + fDate(req.fromDate),
+      body: req.days + ' day recorded by HR' + (reason ? ' (' + reason + ')' : '') + '.' +
+        (['employer_local','annual','sick','vacation','family_medical','casual'].includes(req.type) ? ' Your ' + label + ' balance has been updated.' : '')
+    });
+    ok = true;
+  }catch(e){ console.warn('[bulk leave] notification failed', req.empId, e); }
+  if(emp.email) await emailLeaveResultToEmployee(emp, req, true, reason).catch(()=>{});
+  return ok;
+}
 async function applyBulkLeave(){
   const date = document.getElementById('bulk-lv-date')?.value;
   const reason = document.getElementById('bulk-lv-reason')?.value || 'Office closed';
@@ -31120,8 +31141,9 @@ async function applyBulkLeave(){
   const T = getLEAVE_TYPES();
   const byType = {}; rows.forEach(r=>{ byType[r.type]=(byType[r.type]||0)+1; });
   if(!confirm('Record leave on '+fDate(date)+' for '+rows.length+' employee(s)?\n\n'+
-    Object.entries(byType).map(([k,n])=>'  '+(T[k]?.label||k)+': '+n).join('\n')+'\n\nBalances are deducted and attendance is marked. No emails are sent.')) return;
+    Object.entries(byType).map(([k,n])=>'  '+(T[k]?.label||k)+': '+n).join('\n')+'\n\nBalances are deducted, attendance is marked and each employee is notified.')) return;
   const ok=[], failed=[];
+  let notified = 0;
   const base = Date.now();
   for(let i=0;i<rows.length;i++){
     const r = rows[i];
@@ -31139,16 +31161,17 @@ async function applyBulkLeave(){
       _leaveRequests.unshift(rec);
       await deductLeaveBalance(rec);
       await createLeaveAttendanceRecords(rec).catch(()=>{});
+      if(await _bulkLeaveNotify(rec, reason)) notified++;
       ok.push(r);
     }catch(e){ failed.push(r.name+': '+(e.message||e)); }
   }
   hideLoader();
   const okBy = {}; ok.forEach(r=>{ okBy[r.type]=(okBy[r.type]||0)+1; });
   dbAddAudit(CU.name, 'Bulk leave on '+date+' ('+reason+'): '+ok.length+' recorded — '+
-    Object.entries(okBy).map(([k,n])=>(T[k]?.label||k)+' '+n).join(', ')+(failed.length?'; '+failed.length+' not recorded':''));
+    Object.entries(okBy).map(([k,n])=>(T[k]?.label||k)+' '+n).join(', ')+'; '+notified+' notified'+(failed.length?'; '+failed.length+' not recorded':''));
   closeModal();
-  if(failed.length) toast(ok.length+' recorded. Not recorded: '+failed.join('; '),'error');
-  else toast(ok.length+' employee(s) recorded for '+fDate(date)+'.','success');
+  if(failed.length) toast(ok.length+' recorded, '+notified+' notified. Not recorded: '+failed.join('; '),'error');
+  else toast(ok.length+' employee(s) recorded for '+fDate(date)+' and '+notified+' notified.','success');
   if(typeof renderLeave==='function') renderLeave();
 }
 
