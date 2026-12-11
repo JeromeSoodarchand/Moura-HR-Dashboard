@@ -16030,8 +16030,19 @@ function renderDashboard(){
 }
 
 // ─── EMPLOYEES ────────────────────────────────────────────────────────────────
+// Offboarded employees the current user may see. getScopedEmps() leaves them
+// out by design, so the Employees "Offboarded" filter and the Offboarding page
+// both came up empty (v267/v268). HR and admin see all; an HOD sees those who
+// reported to them or were in their department.
+function _visibleOffboarded(){
+  const all = getEmps().filter(e=>e.status==='offboarded');
+  if(!CU || CU.role==='admin' || CU.role==='hr') return all;
+  const me = (typeof _findHodEmp==='function') ? _findHodEmp() : null;
+  const myName = me?.name || CU.name, myDept = me?.dept || null;
+  return all.filter(e => e.manager===myName || (myDept && e.dept===myDept));
+}
 function renderEmployees(){
-  let list=[...getScopedEmps()];
+  let list = (ef==='offboarded') ? _visibleOffboarded() : [...getScopedEmps()];
   if(ef!=='all')list=list.filter(e=>e.status===ef);
   if(empSearch)list=list.filter(e=>[e.name,e.dept,e.role,e.email].join(' ').toLowerCase().includes(empSearch));
   const showSal=hasPerm('view_salary');
@@ -17108,13 +17119,7 @@ function renderOffboarding(){
   // 'offboarded' always gave an empty list -- MTI HR offboarded three people
   // and saw none of them here (fixed v267). HR and admin see every offboarded
   // employee; an HOD sees those who reported to them or sat in their department.
-  const _allOff = getEmps().filter(e=>e.status==='offboarded');
-  let off = _allOff;
-  if(CU && CU.role!=='admin' && CU.role!=='hr'){
-    const me = (typeof _findHodEmp==='function') ? _findHodEmp() : null;
-    const myName = me?.name || CU.name, myDept = me?.dept || null;
-    off = _allOff.filter(e => e.manager===myName || (myDept && e.dept===myDept));
-  }
+  const off = _visibleOffboarded();
   off.sort((a,b)=>String(b.lastDay||'').localeCompare(String(a.lastDay||'')));
   document.getElementById('off-tbody').innerHTML=off.map(emp=>{
     const c=aColor(emp.name),cl=emp.offChecklist||{},done=Object.values(cl).filter(Boolean).length,tot=Object.keys(cl).length;
@@ -20820,7 +20825,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761267';
+const _APP_VERSION='1780761268';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
