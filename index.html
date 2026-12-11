@@ -13846,6 +13846,14 @@ function _sbCreate(url, key){
         neq: function(col, val){ this._filters.push(col+'=neq.'+encodeURIComponent(val)); return this; },
         gte: function(col, val){ this._filters.push(col+'=gte.'+encodeURIComponent(val)); return this; },
         lte: function(col, val){ this._filters.push(col+'=lte.'+encodeURIComponent(val)); return this; },
+        // in() was called in several places but never existed on this client,
+        // so those calls threw: Bulk leave stopped with "Could not read
+        // balances", and the overlap check fell back to the page's own copy
+        // of the requests. PostgREST form: col=in.("a","b"). (v265)
+        in: function(col, vals){
+          const list = (Array.isArray(vals)?vals:[vals]).map(v=>encodeURIComponent('"'+String(v).replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"')).join(',');
+          this._filters.push(col+'=in.('+list+')'); return this;
+        },
         order: function(col, opts){ this._order = col+(opts&&opts.ascending===false?'.desc':'.asc'); return this; },
         limit: function(n){ this._lim = n; return this; },
         single: function(){ this._single = true; return this; },
@@ -20801,7 +20809,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761264';
+const _APP_VERSION='1780761265';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
