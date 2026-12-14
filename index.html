@@ -13578,6 +13578,11 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
                 <input class="fi" id="settings-leave-notify-emails" placeholder="arielle@valerefuneral.com, ervin@valerefuneral.com">
                 <div style="font-size:11.5px;color:var(--text3);margin-top:4px">Comma-separated. Copied on every leave request when it is submitted, in addition to the employee's manager. Leave blank to notify the manager only.</div>
               </div>
+              <div class="fg"><label class="fl">Leave day counting</label>
+                <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer">
+                  <input type="checkbox" id="settings-leave-all-days"> Count leave on every day, including weekends and public holidays (24/7 operations)</label>
+                <div style="font-size:11.5px;color:var(--text3);margin-top:4px">Off: leave counts only the employee's working days and skips public holidays. On: every day in the leave period is deducted and marked as leave.</div>
+              </div>
               <div class="fg"><label class="fl">Daily attendance alert</label>
                 <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;margin-bottom:6px">
                   <input type="checkbox" id="settings-att-alert-enabled"> Email HR every morning at 10:00 with late arrivals, absences without leave, and missing clock-outs</label>
@@ -16998,8 +17003,28 @@ async function dbGetShifts(){
 // so a 23:50 clock-in matches a 00:00 shift rather than an 08:30 one.
 //
 // Without a clockIn the behaviour is the employee's named shift, as before.
+// "24/7 — no fixed hours" (v270). Valere runs round the clock with no shifts
+// at all: people start whenever operations need them. Judging them against a
+// 08:30 start made every evening or night clock-in "late" and every day they
+// were not called in "missing". For these employees the shift is taken to
+// start when they clocked in, so nobody is late, and missing-attendance and
+// late-arrival anomalies are not raised. Long shifts and missing clock-outs
+// are still flagged.
+const NO_FIXED_SHIFT = '24/7';
+function _noFixedHours(emp){ return !!emp && String(emp.shiftName||'').trim() === NO_FIXED_SHIFT; }
 function getEmpShift(emp, clockIn){
   if(!emp) return {startTime:'08:30', endTime:'17:00', crossesMidnight:false};
+  if(_noFixedHours(emp)){
+    const t = clockIn ? new Date(clockIn) : null;
+    if(t && !isNaN(t)){
+      const pad = v => String(v).padStart(2,'0');
+      const hrs = parseFloat(getSettings().workHours) || 8;
+      const end = new Date(t.getTime() + hrs*3600000);
+      return { startTime: pad(t.getHours())+':'+pad(t.getMinutes()), endTime: pad(end.getHours())+':'+pad(end.getMinutes()),
+               crossesMidnight: end.getDate()!==t.getDate(), name: NO_FIXED_SHIFT };
+    }
+    return { startTime: emp.shiftStart||'00:00', endTime: emp.shiftEnd||'23:59', crossesMidnight:false, name: NO_FIXED_SHIFT };
+  }
   // The employee's own columns, not an arbitrary company shift: the previous
   // `|| compShifts[0]` fallback silently put anyone whose shiftName no longer
   // matched a defined shift onto whichever shift happened to be listed first.
@@ -17724,9 +17749,10 @@ function openModal(type,pid,pid2){
             const compId = emp?.companyId || _COMPANY_ID || 1;
             const shifts = (_cache.shifts||[]).filter(s=>String(s.companyId)===String(compId));
             const cur = emp?.shiftName||'Day';
-            return shifts.length
+            return (shifts.length
               ? shifts.map(s=>`<option value="${s.name}" ${cur===s.name?'selected':''}>${s.name} (${s.startTime}–${s.endTime})</option>`).join('')
-              : `<option value="Day">Day Shift (08:30–17:00)</option>`;
+              : `<option value="Day" ${cur!==NO_FIXED_SHIFT?'selected':''}>Day Shift (08:30–17:00)</option>`)
+              + `<option value="${NO_FIXED_SHIFT}" ${cur===NO_FIXED_SHIFT?'selected':''}>24/7 — no fixed hours</option>`;
           })()}
         </select>
         <div id="fclockmode-schedule" style="display:none;margin-top:10px;padding:10px 12px;background:var(--bg2);border-radius:var(--radius);border:1px solid var(--border)">
@@ -18187,8 +18213,8 @@ async function submitAdd(){
     clockMode:document.getElementById('fclockmode')?.value||'kiosk',
     subDept: document.getElementById('fsubdept')?.value||null,
     shiftName: document.getElementById('fshift')?.value||'Day',
-    shiftStart: (()=>{ const s=(_cache.shifts||[]).find(sh=>sh.name===document.getElementById('fshift')?.value); return s?.startTime||'08:30'; })(),
-    shiftEnd: (()=>{ const s=(_cache.shifts||[]).find(sh=>sh.name===document.getElementById('fshift')?.value); return s?.endTime||'17:00'; })(),
+    shiftStart: (()=>{ const v=document.getElementById('fshift')?.value; if(v===NO_FIXED_SHIFT) return '00:00'; const s=(_cache.shifts||[]).find(sh=>sh.name===v); return s?.startTime||'08:30'; })(),
+    shiftEnd: (()=>{ const v=document.getElementById('fshift')?.value; if(v===NO_FIXED_SHIFT) return '23:59'; const s=(_cache.shifts||[]).find(sh=>sh.name===v); return s?.endTime||'17:00'; })(),
     attendanceEditor:document.getElementById('fatt-editor')?.checked||false,
     isHOD:document.getElementById('fis-hod')?.checked||false,
     isSeniorHOD:document.getElementById('fis-senior-hod')?.checked||false,
@@ -18350,6 +18376,15 @@ function submitEdit(id){
   // 2026). Left untouched when the box is empty.
   const _fstEl=document.getElementById('fst');
   if(_fstEl && _fstEl.value) emp.start=_fstEl.value;
+  // Shift (v270): shown on Edit Employee but never saved back, like the start
+  // date above. Times come from the company shift of that name.
+  const _fshEl=document.getElementById('fshift');
+  if(_fshEl && _fshEl.value && _fshEl.value!==emp.shiftName){
+    emp.shiftName=_fshEl.value;
+    const _sh=(_cache.shifts||[]).find(sh=>sh.name===_fshEl.value);
+    if(_sh){ emp.shiftStart=_sh.startTime; emp.shiftEnd=_sh.endTime; }
+    else if(_fshEl.value===NO_FIXED_SHIFT){ emp.shiftStart='00:00'; emp.shiftEnd='23:59'; }
+  }
   const otEl=document.getElementById('fis-ot-eligible');
   if(otEl!==null) emp.otEligible=otEl.checked;
   const mlEl=document.getElementById('fis-menstrual');
@@ -19476,6 +19511,8 @@ function renderSettings(){
   _renderHrEmailWarning(cs);
   const lnEl2=document.getElementById('settings-leave-notify-emails');
   if(lnEl2) lnEl2.value=cs.leaveNotifyEmails||'';
+  const lad2=document.getElementById('settings-leave-all-days');
+  if(lad2) lad2.checked = cs.leaveCountsAllDays===true || cs.leaveCountsAllDays==='true';
   const aaEn2=document.getElementById('settings-att-alert-enabled');
   if(aaEn2) aaEn2.checked = cs.attendanceAlertEnabled===true || cs.attendanceAlertEnabled==='true';
   const aaEm2=document.getElementById('settings-att-alert-emails');
@@ -19798,6 +19835,8 @@ function saveCompanySettings(){
   if(alertEl) cs.alertEmails=alertEl.value.trim();
   const lnEl=document.getElementById('settings-leave-notify-emails');
   if(lnEl) cs.leaveNotifyEmails=lnEl.value.trim();
+  const lad=document.getElementById('settings-leave-all-days');
+  if(lad) cs.leaveCountsAllDays = lad.checked ? 'true' : 'false';
   const aaEn=document.getElementById('settings-att-alert-enabled');
   if(aaEn) cs.attendanceAlertEnabled = aaEn.checked ? 'true' : 'false';
   const aaEm=document.getElementById('settings-att-alert-emails');
@@ -20825,7 +20864,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761268';
+const _APP_VERSION='1780761270';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -24453,7 +24492,20 @@ function overlapMessage(o){
   return 'There is already a '+String(o.status).toLowerCase()+' '+label+' request for '+when+'. Cancel that one first if you want to change it.';
 }
 
+// Leave counted on every calendar day (v269). For a 24/7 operation (Valere,
+// Dec 2026) a leave over a weekend or a public holiday is a real absence and
+// must come off the balance; the Mon-Fri / skip-holidays count made 18-19 Dec
+// (Fri+Sat) worth one day. Company Settings -> "Count leave on every day".
+function _leaveAllDays(){
+  const v = getSettings().leaveCountsAllDays;
+  return v === true || v === 'true';
+}
 function countWorkingDays(from, to, empId){
+  if(_leaveAllDays()){
+    let n = 0; const c = new Date(from+'T00:00:00'), e = new Date(to+'T00:00:00');
+    while(c <= e){ n++; c.setDate(c.getDate()+1); }
+    return n;
+  }
   const dows = workingDowSet(empId);
   let count=0, cur=new Date(from+'T00:00:00');
   const end=new Date(to+'T00:00:00');
@@ -26929,8 +26981,9 @@ function _anomaliesForDate(date, recs, emps){
   emps.forEach(emp=>{
     const empRecs = dayRecs.filter(r=>String(r.empId)===String(emp.id));
 
-    // Missing attendance (not a weekend/holiday, not today still in progress)
-    if(empRecs.length===0 && !isWeekend && !isHoliday){
+    // Missing attendance (not a weekend/holiday, not today still in progress;
+    // never for 24/7 staff, who have no schedule to be missing from)
+    if(empRecs.length===0 && !isWeekend && !isHoliday && !_noFixedHours(emp)){
       // Check if there's an approved leave for this date
       const onLeave = (_leaveRequests||[]).find(r=>
         String(r.empId)===String(emp.id) &&
@@ -26966,8 +27019,8 @@ function _anomaliesForDate(date, recs, emps){
           note: fmtDuration(rec.durationMinutes)+' recorded' });
       }
 
-      // Late arrival (only flag if clocked in)
-      if(rec.clockIn){
+      // Late arrival (only flag if clocked in; 24/7 staff have no start time)
+      if(rec.clockIn && !_noFixedHours(emp)){
         const ci = new Date(rec.clockIn);
         const h = ci.getHours(), m = ci.getMinutes();
         if(h > ANOMALY_THRESHOLDS.late_hour || (h===ANOMALY_THRESHOLDS.late_hour && m > ANOMALY_THRESHOLDS.late_minute)){
@@ -30260,12 +30313,13 @@ async function createLeaveAttendanceRecords(req){
     // never disagree. Hardcoding Mon-Fri here meant an approved weekend leave
     // at a 24/7 site wrote no attendance at all.
     const _dows = workingDowSet(req.empId);
+    const _allDays = _leaveAllDays();
     while(cur <= to){
       const dayOfWeek = cur.getDay();
-      if(_dows.has(dayOfWeek)){
-        // Skip public holidays
+      if(_allDays || _dows.has(dayOfWeek)){
+        // Skip public holidays (unless leave counts on every day)
         const dateStr = `${cur.getFullYear()}-${String(cur.getMonth()+1).padStart(2,'0')}-${String(cur.getDate()).padStart(2,'0')}`;
-        if(!isDayHoliday(dateStr)){
+        if(_allDays || !isDayHoliday(dateStr)){
           // Build clock_in and clock_out timestamps for the leave day.
           // A half-day request stores days = 0.5, but this used to write the
           // whole shift regardless -- so half a day's leave showed as a full
@@ -30946,6 +31000,24 @@ async function notifyHODofLeaveRequest(req){
   for(const hod of hodList.concat(_copyList)){
     if(hod.email) await emailLeaveRequestToHOD(emp, hod, req).catch(()=>{});
   }
+  // And a bell notification inside SolentraHR for every recipient who is an
+  // employee here (v269). Approvers at Valere said they were never told of new
+  // requests: the emails were sent, but nothing showed in the app itself.
+  try{
+    const _lbl = getLEAVE_TYPES()[req.type]?.label || req.type;
+    const _notified = new Set();
+    for(const h of hodList.concat(_copyList)){
+      const key = (h.email||'').toLowerCase();
+      const target = h.id && gE(h.id) ? gE(h.id)
+        : getEmps().find(e => e.status!=='offboarded' && key && (e.email||'').toLowerCase()===key);
+      if(!target || String(target.id)===String(emp.id) || _notified.has(String(target.id))) continue;
+      _notified.add(String(target.id));
+      dbSaveNotification({ empId: target.id, kind: 'leave_request',
+        title: '📝 Leave request — ' + emp.name,
+        body: _lbl + ', ' + fDate(req.fromDate) + (req.toDate && req.toDate!==req.fromDate ? ' to ' + fDate(req.toDate) : '') +
+              ' (' + req.days + ' day' + (parseFloat(req.days)===1?'':'s') + '). Awaiting approval.' }).catch(()=>{});
+    }
+  }catch(e){ console.warn('[leave] approver bell notification failed', e); }
   if(!hasEmail) showHODLeaveNotifModal(req);
 }
 
