@@ -20880,7 +20880,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761274';
+const _APP_VERSION='1780761275';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -22025,6 +22025,31 @@ async function renderAttendanceReport(){
     }
   }
 
+  // One line per day (v275): a half-day Leave row on a day the employee also
+  // clocked is shown as a note on the worked row instead of a second line with
+  // made-up clock times. Display only -- both records stay in the database.
+  if(tab!=='employee'){
+    const _hl = {};
+    list.forEach(r=>{
+      if(r._missing || r.location!=='Leave') return;
+      const m = /^(.*?)\s*—\s*approved half-day leave \((morning|afternoon)\)/.exec(r.notes||'');
+      if(m) (_hl[r.empId+'|'+r.date] = _hl[r.empId+'|'+r.date] || []).push({r, label:m[1].trim(), part:m[2]});
+    });
+    const _worked = new Set(list.filter(r=>!r._missing && r.location!=='Leave' && _hl[r.empId+'|'+r.date])
+                                .map(r=>r.empId+'|'+r.date));
+    if(_worked.size){
+      const _done = new Set();
+      list = list
+        .filter(r=>!(r.location==='Leave' && _worked.has(r.empId+'|'+r.date) && (_hl[r.empId+'|'+r.date]||[]).some(x=>x.r===r)))
+        .map(r=>{
+          const k = r.empId+'|'+r.date;
+          if(r._missing || r.location==='Leave' || !_worked.has(k) || _done.has(k)) return r;
+          _done.add(k);
+          return Object.assign({}, r, {_halfLeave: _hl[k].map(x=>'½ day '+x.label+' ('+x.part+')').join(', ')});
+        });
+    }
+  }
+
   const tbody = document.getElementById('att-tbody');
   if(!tbody) return;
 
@@ -22111,6 +22136,7 @@ async function renderAttendanceReport(){
       <td style="padding:8px 12px;color:var(--text2);font-size:12px">${r.location||'—'}</td>
       <td style="padding:8px 12px;font-size:11.5px">
         ${anom.flag?`<span style="color:var(--amber)">⚠ ${anom.reason}</span>`:''}
+        ${r._halfLeave?`<span style="display:inline-block;background:#F1EFE8;color:#5F5E5A;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600">🏖 ${_esc(r._halfLeave)}</span> `:''}
         ${r.notes&&r.notes.includes('Permission')?`<span style="display:inline-block;background:#EDE9FE;color:#7C3AED;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600">🕐 Permission</span> `:''}
         ${r.notes&&!anom.flag?`<span style="color:var(--text3)">${r.notes}</span>`:''}
       </td>
