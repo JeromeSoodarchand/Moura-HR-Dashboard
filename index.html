@@ -20888,7 +20888,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761276';
+const _APP_VERSION='1780761279';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -21999,7 +21999,7 @@ async function renderAttendanceReport(){
   const _anomEx = new Set(await _anomExemptList());
   // Anomaly detection helper
   function isAnomalous(r){
-    if(_anomEx.has(String(r.empId))) return {flag:false, reason:''};
+    if(_anomEx.has(String(r.empId)) || gE(r.empId)?.clockMode==='simple') return {flag:false, reason:''};
     // A Leave row is not a clocking, so it can't be late, short or
     // missing a clock-out. An afternoon half-day starts at midday by design.
     if(r.location==='Leave') return {flag:false, reason:''};
@@ -22016,7 +22016,7 @@ async function renderAttendanceReport(){
     const lateMinutes = lh*60+lm+30;
     const ci = new Date(r.clockIn);
     const ciMins = ci.getHours()*60+ci.getMinutes();
-    if(ciMins > lateMinutes) return {flag:true, reason:`Late arrival (after ${shift.startTime})`};
+    if(ciMins > lateMinutes && !(emp && _isRosterEmp(emp))) return {flag:true, reason:`Late arrival (after ${shift.startTime})`};
     return {flag:false, reason:''};
   }
 
@@ -27054,10 +27054,15 @@ function _anomaliesForDate(date, recs, emps){
 
   emps.forEach(emp=>{
     const empRecs = dayRecs.filter(r=>String(r.empId)===String(emp.id));
+    // Roster staff (Morning / Night / Off, v278): their off days are nowhere in
+    // the system, so a day with no record is not "missing"; a night shift
+    // starts in the evening, so it is not "late"; and a night runs ~16 hours,
+    // so "long" starts at 17 hours for them instead of 12.
+    const _roster = _isRosterEmp(emp);
 
     // Missing attendance (not a weekend/holiday, not today still in progress;
     // never for 24/7 staff, who have no schedule to be missing from)
-    if(empRecs.length===0 && !isWeekend && !isHoliday && !_noFixedHours(emp)){
+    if(empRecs.length===0 && !isWeekend && !isHoliday && !_noFixedHours(emp) && !_roster){
       // Check if there's an approved leave for this date
       const onLeave = (_leaveRequests||[]).find(r=>
         String(r.empId)===String(emp.id) &&
@@ -27088,13 +27093,13 @@ function _anomaliesForDate(date, recs, emps){
       }
 
       // Long shift
-      if(rec.clockOut && rec.durationMinutes!==null && rec.durationMinutes > ANOMALY_THRESHOLDS.long_shift_mins){
+      if(rec.clockOut && rec.durationMinutes!==null && rec.durationMinutes > (_roster ? 1020 : ANOMALY_THRESHOLDS.long_shift_mins)){
         anomalies.push({ type:'long_shift', emp, rec, date,
           note: fmtDuration(rec.durationMinutes)+' recorded' });
       }
 
       // Late arrival (only flag if clocked in; 24/7 staff have no start time)
-      if(rec.clockIn && !_noFixedHours(emp)){
+      if(rec.clockIn && !_noFixedHours(emp) && !_roster){
         const ci = new Date(rec.clockIn);
         const h = ci.getHours(), m = ci.getMinutes();
         if(h > ANOMALY_THRESHOLDS.late_hour || (h===ANOMALY_THRESHOLDS.late_hour && m > ANOMALY_THRESHOLDS.late_minute)){
@@ -27139,7 +27144,9 @@ async function runAnomalyCheck(){
   }
 
   const _anomEx = new Set(await _anomExemptList());
-  const emps = getScopedEmps().filter(e=>e.status!=='offboarded' && !_anomEx.has(String(e.id)));
+  // Auto (self-clocking) staff are clocked by the system, so their times say
+  // nothing about attendance -- left out like the exempt list (v277).
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded' && !_anomEx.has(String(e.id)) && e.clockMode!=='simple');
   const anomalies = [];
   dates.forEach(d=>{ anomalies.push(..._anomaliesForDate(d, recs, emps)); });
   _lastAnomalies = anomalies;
@@ -27195,17 +27202,21 @@ function renderAnomalyList(anomalies, date, dateTo){
   const byType = {};
   anomalies.forEach(a=>{ if(!byType[a.type]) byType[a.type]=[]; byType[a.type].push(a); });
 
+  // The summary chips filter the list below (v279): click one to see only that
+  // kind, click it again (or "All") to see everything.
+  if(_anomTypeFilter && !byType[_anomTypeFilter]) _anomTypeFilter = '';
   const summary = Object.entries(byType).map(([type,items])=>{
     const cfg = ANOMALY_TYPES[type];
-    return '<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:500;background:'+cfg.bg+';color:'+cfg.color+';margin-right:6px;margin-bottom:6px">'+
+    return '<span class="anom-chip" data-type="'+type+'" onclick="anomFilterType('+_q(type)+')" title="Show only '+cfg.label+'" style="cursor:pointer;display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:500;background:'+cfg.bg+';color:'+cfg.color+';margin-right:6px;margin-bottom:6px;border:2px solid transparent">'+
       cfg.icon+' '+cfg.label+': '+items.length+'</span>';
-  }).join('');
+  }).join('') +
+    '<span class="anom-chip" data-type="" onclick="anomFilterType(\'\')" style="cursor:pointer;display:inline-flex;align-items:center;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:500;background:var(--bg2);color:var(--text2);margin-bottom:6px;border:2px solid transparent">All</span>';
 
   const rows = anomalies.map((a,idx)=>{
     const cfg  = ANOMALY_TYPES[a.type];
     const c    = aColor(a.emp.name);
     const recId = a.rec ? String(a.rec.id) : '';
-    return '<tr id="anom-row-'+idx+'">'+
+    return '<tr id="anom-row-'+idx+'" data-type="'+a.type+'">'+
       '<td><div class="emp-cell">'+
         '<div class="avatar" style="background:'+c+'22;color:'+c+';width:26px;height:26px;font-size:10px">'+inits(a.emp.name)+'</div>'+
         '<div><div style="font-weight:500">'+a.emp.name+'</div><div class="txs tm">'+( a.emp.dept||'')+'</div></div>'+
@@ -27249,6 +27260,21 @@ function renderAnomalyList(anomalies, date, dateTo){
       '</tr></thead>'+
       '<tbody>'+rows+'</tbody>'+
     '</table></div>';
+  anomFilterType(_anomTypeFilter, true);
+}
+
+let _anomTypeFilter = '';
+function anomFilterType(type, keep){
+  // Clicking the chip that is already selected shows everything again.
+  _anomTypeFilter = (!keep && type && type === _anomTypeFilter) ? '' : (type || '');
+  document.querySelectorAll('#anomaly-body tr[data-type]').forEach(tr=>{
+    tr.style.display = (!_anomTypeFilter || tr.dataset.type === _anomTypeFilter) ? '' : 'none';
+  });
+  document.querySelectorAll('#anomaly-body .anom-chip').forEach(ch=>{
+    const on = ch.dataset.type === _anomTypeFilter;
+    ch.style.borderColor = on ? 'currentColor' : 'transparent';
+    ch.style.boxShadow = on ? '0 1px 4px rgba(0,0,0,.18)' : 'none';
+  });
 }
 
 // The record behind an anomaly row. The actions used to look it up only in the
