@@ -17757,6 +17757,10 @@ function openModal(type,pid,pid2){
         ${emp&&emp.id!=null?`<label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="fnoscan" data-loaded="0" style="margin-top:2px">
           <span><strong>Clock in without scanning</strong> — for Tier 2/3: the location buttons clock in directly, with no QR scan (e.g. on a laptop). The device's location is still recorded where the browser allows it.</span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="fanomexempt" data-loaded="0" style="margin-top:2px">
+          <span><strong>Doesn't clock in or out</strong> — leave this employee out of the anomaly checks (missing days, late, no clock-out).</span>
         </label>`:''}
       </div>
       <div class="fg"><label class="fl">Shift</label>
@@ -18110,6 +18114,8 @@ function openModal(type,pid,pid2){
     }
     const _ns = document.getElementById('fnoscan');
     if(_ns && empForModal) _noScanList().then(l=>{ _ns.checked = l.includes(String(empForModal.id)); _ns.dataset.loaded='1'; });
+    const _ax = document.getElementById('fanomexempt');
+    if(_ax && empForModal) _anomExemptList().then(l=>{ _ax.checked = l.includes(String(empForModal.id)); _ax.dataset.loaded='1'; });
     // Render fingerprint status — works for both view and edit profile
     if(typeof pid !== 'undefined' && pid){
       const fpEl = document.getElementById('fp-section-'+pid);
@@ -18374,6 +18380,8 @@ function submitEdit(id){
   if(cmEl2) emp.clockMode=cmEl2.value||'kiosk';
   const _nsEl=document.getElementById('fnoscan');
   if(_nsEl && _nsEl.dataset.loaded==='1') _setNoScan(emp.id, _nsEl.checked).catch(()=>{});
+  const _axEl=document.getElementById('fanomexempt');
+  if(_axEl && _axEl.dataset.loaded==='1') _setAnomExempt(emp.id, _axEl.checked).catch(()=>{});
   // Save self-clocking schedule if applicable
   const _sched = _readClockModeSchedule();
   if(Object.keys(_sched).length){ emp.workStart=_sched.workStart; emp.workEnd=_sched.workEnd; emp.workDays=_sched.workDays; }
@@ -20880,7 +20888,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761275';
+const _APP_VERSION='1780761276';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -21988,8 +21996,10 @@ async function renderAttendanceReport(){
             : document.getElementById('att-tab-employee')?.classList.contains('active') ? 'employee'
             : 'anomaly';
 
+  const _anomEx = new Set(await _anomExemptList());
   // Anomaly detection helper
   function isAnomalous(r){
+    if(_anomEx.has(String(r.empId))) return {flag:false, reason:''};
     // A Leave row is not a clocking, so it can't be late, short or
     // missing a clock-out. An afternoon half-day starts at midday by design.
     if(r.location==='Leave') return {flag:false, reason:''};
@@ -26066,6 +26076,25 @@ async function _setNoScan(empId, on){
   await dbSetSetting('clockNoScanEmps', JSON.stringify(next));
   dbAddAudit(CU?.name||'HR', (on?'Allowed':'Removed')+' clock-in without scanning for '+(gE(empId)?.name||empId)).catch(()=>{});
 }
+// ── LEFT OUT OF ANOMALIES (v276) ─────────────────────────────────────────────
+// Directors and others who don't clock in or out (Jason Crerar, Ricardo
+// Yenketsamy, Colin Govender, Ambalan and Thesen Mudali, Dec 2026). Kept per
+// company in company_settings under anomalyExemptEmps, like clockNoScanEmps.
+async function _anomExemptList(){
+  try{
+    const v = await dbGetSetting('anomalyExemptEmps');
+    const a = v ? JSON.parse(v) : [];
+    return Array.isArray(a) ? a.map(String) : [];
+  }catch(e){ return []; }
+}
+async function _setAnomExempt(empId, on){
+  const l = await _anomExemptList();
+  const k = String(empId), has = l.includes(k);
+  if(on === has) return;
+  const next = on ? [...l, k] : l.filter(x=>x!==k);
+  await dbSetSetting('anomalyExemptEmps', JSON.stringify(next));
+  dbAddAudit(CU?.name||'HR', (on?'Left out of':'Put back in')+' anomalies: '+(gE(empId)?.name||empId)).catch(()=>{});
+}
 async function empNoScanClockIn(empId, locationId, locationName){
   if(!confirm('Clock in at '+locationName+' now?')) return;
   try{
@@ -27109,7 +27138,8 @@ async function runAnomalyCheck(){
     recs = S.get('attendance',[]).filter(r=>r.date>=from && r.date<=to);
   }
 
-  const emps = getScopedEmps().filter(e=>e.status!=='offboarded');
+  const _anomEx = new Set(await _anomExemptList());
+  const emps = getScopedEmps().filter(e=>e.status!=='offboarded' && !_anomEx.has(String(e.id)));
   const anomalies = [];
   dates.forEach(d=>{ anomalies.push(..._anomaliesForDate(d, recs, emps)); });
   _lastAnomalies = anomalies;
