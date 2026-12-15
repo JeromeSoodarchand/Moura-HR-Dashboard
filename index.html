@@ -1072,6 +1072,7 @@ async function addCompany(){
     // Clear ALL caches so next fetch gets fresh data from Supabase
     _companiesCache = null;
     localStorage.removeItem('pdhr_companies');
+    delete _S_MEM['companies'];
     if(input) input.value='';
     // Re-fetch and re-render
     await renderCompanyMgmt();
@@ -14079,9 +14080,24 @@ function showSbStatus(msg,type){
 }
 
 // ─── STORAGE HELPERS (localStorage fallback when Supabase not connected) ──────
+// Every value written is also kept in memory for this page (v271). At MTI the
+// browser's storage fills up with attendance, and setItem then fails without a
+// word: the company settings loaded from the database were never kept, so the
+// page fell back to the built-in defaults -- which have no Vacation Leave, the
+// default departments, Mon-Fri, and so on. HR saw no Vacation Leave on Leave
+// on Behalf for that reason. Reads now come from memory first, so what was
+// loaded this session is used whether or not the browser could store it.
+const _S_MEM = Object.create(null);
 const S={
-  get:(k,def=null)=>{try{const v=localStorage.getItem('pdhr_'+k);return v?JSON.parse(v):def;}catch{return def;}},
-  set:(k,v)=>{try{localStorage.setItem('pdhr_'+k,JSON.stringify(v));}catch{}}
+  get:(k,def=null)=>{
+    if(k in _S_MEM){ try{ return JSON.parse(_S_MEM[k]); }catch{ return def; } }
+    try{const v=localStorage.getItem('pdhr_'+k);return v?JSON.parse(v):def;}catch{return def;}
+  },
+  set:(k,v)=>{
+    let str; try{ str=JSON.stringify(v); }catch{ return; }
+    if(str===undefined){ delete _S_MEM[k]; } else { _S_MEM[k]=str; }
+    try{localStorage.setItem('pdhr_'+k,str);}catch{}
+  }
 };
 
 // ── Session storage (sessionStorage — per-tab, survives refresh, not shared across tabs) ───
@@ -20864,7 +20880,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761270';
+const _APP_VERSION='1780761274';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -21974,6 +21990,9 @@ async function renderAttendanceReport(){
 
   // Anomaly detection helper
   function isAnomalous(r){
+    // A Leave row is not a clocking, so it can't be late, short or
+    // missing a clock-out. An afternoon half-day starts at midday by design.
+    if(r.location==='Leave') return {flag:false, reason:''};
     // Clocked in away from the location's geofence — checked first, since it
     // says something different from a timing problem.
     if(r.geoStatus==='out') return {flag:true, reason:'Out of range'+(r.geoDistance?' ('+r.geoDistance+'m)':'')};
@@ -30298,8 +30317,22 @@ async function createLeaveAttendanceRecords(req){
 
   try{
     const settings = getSettings();
-    const workStart = settings.workStart || '08:30';
-    const workEnd   = settings.workEnd   || '17:00';
+    let workStart = settings.workStart || '08:30';
+    let workEnd   = settings.workEnd   || '17:00';
+    // Read the company's hours straight from the database. The cached
+    // settings can be stale or missing (full browser storage), and the
+    // 17:00 fallback then stamped leave days past MTI's 16:30 finish.
+    try{
+      const _cid = req.companyId || _COMPANY_ID || emp.companyId;
+      const {data:_wh} = await _sb.from('company_settings').select('key,value')
+        .eq('company_id', _cid).in('key', ['workStart','workEnd']);
+      (_wh||[]).forEach(r=>{
+        let v = r.value; try{ v = JSON.parse(v); }catch(e){}
+        if(/^\d{2}:\d{2}$/.test(String(v||''))){
+          if(r.key==='workStart') workStart = v; else workEnd = v;
+        }
+      });
+    }catch(e){}
     const leaveLabel = getLEAVE_TYPES()[req.type]?.label || req.type;
 
     // Get all working days in the leave period
@@ -30358,13 +30391,24 @@ async function createLeaveAttendanceRecords(req){
     // Check for existing attendance on those dates to avoid duplicates
     const dates = rows.map(r=>r.date);
     const {data:existing} = await _sb.from('attendance')
-      .select('date')
+      .select('date, location, notes')
       .eq('emp_id', String(emp.id))
       .gte('date', req.fromDate)
       .lte('date', req.toDate);
 
-    const existingDates = new Set((existing||[]).map(r=>r.date));
-    const newRows = rows.filter(r=>!existingDates.has(r.date));
+    // A half day sits beside the hours worked in the other half, so a clock-in
+    // on that date must not stop it being recorded (v272). Hisham GOPAUL worked
+    // the morning of 27 Nov and took the afternoon unpaid: the fingerprint
+    // record made this skip the date and the leave never showed in attendance.
+    // A half day is skipped only when that date already has a Leave row for the
+    // same half or for the whole day; a full day keeps the old rule.
+    const _halfOf = n => /half-day leave \(afternoon\)/.test(n||'') ? 'pm' : (/half-day leave \(morning\)/.test(n||'') ? 'am' : 'full');
+    const newRows = rows.filter(r=>{
+      const same = (existing||[]).filter(x=>x.date===r.date);
+      const rHalf = _halfOf(r.notes);
+      if(rHalf === 'full') return !same.length;
+      return !same.some(x => x.location==='Leave' && (_halfOf(x.notes)===rHalf || _halfOf(x.notes)==='full'));
+    });
 
     if(!newRows.length){
       console.log('[Leave] Attendance records already exist for this period');
