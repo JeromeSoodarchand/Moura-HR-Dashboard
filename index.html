@@ -20888,7 +20888,7 @@ function copyInviteMessage(){
 
 
 // Cache bust — force reload once if version mismatch
-const _APP_VERSION='1780761279';
+const _APP_VERSION='1780761281';
 const _storedVersion = localStorage.getItem('pdhr_app_version');
 if(_storedVersion && _storedVersion !== _APP_VERSION && !sessionStorage.getItem('_reloaded')){
   sessionStorage.setItem('_reloaded','1');
@@ -24236,7 +24236,9 @@ function getLEAVE_TYPES(){
     const label = (t.key === 'permission')
       ? 'Permission (≤ ' + permissionMaxLabel() + ')'
       : t.label;
-    obj[t.key] = {label, color:t.color, bg:t.bg, maxDays:t.maxDays||0};
+    // hrOnly (v281): a type HR records for an employee but employees never pick
+    // themselves, e.g. MTI's Suspension with Pay.
+    obj[t.key] = {label, color:t.color, bg:t.bg, maxDays:t.maxDays||0, hrOnly:!!t.hrOnly};
   });
   return obj;
 }
@@ -25430,10 +25432,11 @@ function updatePermDuration(){
 // Menstrual leave is offered only to employees marked eligible, so it does not
 // appear on everyone's form. The guard in submitLeaveRequest() is what actually
 // enforces it -- this just keeps the list honest.
-function leaveTypeOptionsFor(empId, selected){
+function leaveTypeOptionsFor(empId, selected, includeHrOnly){
   const showMenstrual = isMenstrualEligible(empId);
   return Object.entries(getLEAVE_TYPES())
     .filter(([k]) => k !== 'menstrual' || showMenstrual)
+    .filter(([k,v]) => !v.hrOnly || includeHrOnly)
     .map(([k,v]) => `<option value="${k}"${String(selected||'')===k?' selected':''}>${v.label}</option>`)
     .join('');
 }
@@ -26124,7 +26127,39 @@ async function empNoScanClockIn(empId, locationId, locationName){
 // could have seen the other. A lock is the only thing that catches that.
 let _clockInFlight = null;
 
+// ── NO END-OF-DAY CLOCK-IN AT MTI (v280) ────────────────────────────────────
+// An office employee who forgot to clock in in the morning and taps at 16:30
+// to leave was recorded as starting a new shift at 16:30. At MTI, from 13:00 an
+// office employee with no clocking yet today cannot clock in; HR adds the day.
+// Roster, 24/7 and Auto staff are not affected, nor anyone on approved leave
+// today (a morning half-day comes in after lunch).
+const MTI_CLOCKIN_CUTOFF = '13:00';
+async function _lateDayClockInRefusal(emp){
+  try{
+    if(!emp) return '';
+    if(String(emp.companyId || _COMPANY_ID || '') !== '2') return '';
+    if(emp.clockMode==='simple' || _noFixedHours(emp) || _isRosterEmp(emp)) return '';
+    const [ch,cm] = MTI_CLOCKIN_CUTOFF.split(':').map(Number);
+    const now = new Date();
+    if(now.getHours()*60+now.getMinutes() < ch*60+cm) return '';
+    if(sbReady()){
+      const t = todayStr();
+      const {data} = await _sb.from('leave_requests').select('id')
+        .eq('emp_id', String(emp.id)).eq('status','approved')
+        .lte('from_date', t).gte('to_date', t).limit(1);
+      if(data && data.length) return '';
+      // Already clocked earlier today (out for lunch, back in): allowed.
+      const {data:att} = await _sb.from('attendance').select('id')
+        .eq('emp_id', String(emp.id)).eq('date', t).neq('location','Leave').limit(1);
+      if(att && att.length) return '';
+    } else return '';
+    return 'You did not clock in this morning, and clock-in closes at '+MTI_CLOCKIN_CUTOFF+'. Please ask HR to add today\'s attendance.';
+  }catch(e){ return ''; }
+}
+
 async function empClockIn(empId, locationId, locationName, howNote, preFix){
+  const _refuse = await _lateDayClockInRefusal(gE(empId));
+  if(_refuse){ toast(_refuse,'error'); return null; }
   const _how = howNote || 'QR clock-in';
   const _lockKey = String(empId);
   if(_clockInFlight === _lockKey){
@@ -26777,6 +26812,8 @@ async function kioskSubmit(){
 }
 
 async function kioskClockIn(emp,loc){
+  const _refuse = await _lateDayClockInRefusal(emp);
+  if(_refuse){ kioskShowResult('⛔  '+emp.name+'\n'+_refuse,'err'); setDotsState('error'); return; }
   // Clock in immediately — don't wait for GPS
   const rec={
     id:Date.now(),empId:emp.id,
@@ -30790,7 +30827,7 @@ async function deductLeaveBalance(req){
     //   menstrual   -- derived per calendar month from the requests themselves
     //                  (see MENSTRUAL_DAYS_PER_MONTH); a stored counter cannot
     //                  express a monthly reset
-    const NO_DEDUCTION = ['permission','unpaid','menstrual'];
+    const NO_DEDUCTION = ['permission','unpaid','menstrual','suspension_paid'];
 
     const field = fieldMap[req.type];
     if(!field){
@@ -31175,7 +31212,7 @@ function _kioskLeaveTypesFor(){
   if(!kls) return;
   const empId = document.getElementById('kiosk-leave-emp')?.value || '';
   const wanted = kls.value;
-  kls.innerHTML = leaveTypeOptionsFor(empId, wanted);
+  kls.innerHTML = leaveTypeOptionsFor(empId, wanted, true); // HR on-behalf form: HR-only types too
   if(wanted && kls.value !== wanted) kls.selectedIndex = 0;
   onKioskLeaveTypeChange();
 }
@@ -32793,7 +32830,8 @@ async function handleEmployeeQRScan(qrData, emp, statusElId){
 
   // Clock in
   try{
-    await empClockIn(emp?.id||'', locationId, locationName);
+    const _rec = await empClockIn(emp?.id||'', locationId, locationName);
+    if(!_rec){ if(statusEl) statusEl.textContent = '⛔ Not clocked in — please see HR.'; return; }
     if(statusEl) statusEl.textContent = '✅ Clocked in at '+locationName+'!';
     // HOD mode: after clock-in, offer to open HR platform
     const empClockMode = emp?.clockMode||'kiosk';
